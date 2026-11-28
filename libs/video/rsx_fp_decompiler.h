@@ -121,6 +121,10 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
  * to do (a 1x1 grid, or no WPOS read), or -1 without mutation when the entry
  * point is not found, the grid is already applied, or the buffer is short. */
 int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy);
+/* Scale SV_POSITION.xy smoothly by 100/res_pct when rendering to an upscaled
+ * internal resolution target (PS3RECOMP_RES_SCALE > 100) so WPOS-reading
+ * lighting/DOF/post shaders sample at full upscaled precision in guest coords. */
+int rsx_fp_apply_wpos_scale(char* hlsl, u32 capacity, u32 res_pct);
 
 /* Decode NV4097_SET_ALPHA_REF for the active surface color format. Ordinary
  * integer render targets use the low 8 bits as UNORM8; W16Z16Y16X16 uses a

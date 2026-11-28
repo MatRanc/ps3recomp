@@ -189,11 +189,14 @@ typedef struct {
     /* SET_SURFACE_FORMAT raster type 2: RSX stores this target in Morton
      * order (a render-to-texture whose texture declares a swizzled layout). */
     int swizzled;
+    /* PS3RECOMP_RES_SCALE: actual host target dimensions (>= w,h when scaled). */
+    u32 host_w, host_h;
 } eng_surface;
 
 typedef struct {
     u32 location, offset;
     u32 w, h;
+    u32 host_w, host_h;
     u32 handle;
     u32 snapshot;          /* sampleable copy, or 0                        */
     u32 snap_w, snap_h;    /* the region that copy holds                    */
@@ -747,6 +750,84 @@ static inline u32 eng_zdep_find_exact(u32 location, u32 offset)
         p = (p + 1u) & (ENG_ZDEP_HASH - 1u);
     }
     return ENG_INVALID;
+}
+
+/* PS3RECOMP_RES_SCALE (default 100): internal resolution scale percentage
+ * (150 = 1080p, 200 = 1440p, 300 = 4K). Scales LOCAL color/depth targets with
+ * guest dimensions >= 160x160 (leaving 8x8 cube probes and 32x32 swz-rt 1x). */
+#define ENG_RES_SCALE_MIN 160u
+static int s_res_scale_pct = -1;
+static u32 eng_res_scale_pct(void)
+{
+    if (s_res_scale_pct < 0) {
+        const char* e = getenv("PS3RECOMP_RES_SCALE");
+        int v = (e && *e) ? atoi(e) : 100;
+        if (v < 100) v = 100;
+        if (v > 400) v = 400;
+        s_res_scale_pct = v;
+    }
+    return (u32)s_res_scale_pct;
+}
+static int eng_scale_target_dim(u32 location, u32 w, u32 h, u32* hw, u32* hh)
+{
+    const u32 pct = eng_res_scale_pct();
+    if (pct > 100u && location == RSX_LOCATION_LOCAL &&
+        w >= ENG_RES_SCALE_MIN && h >= ENG_RES_SCALE_MIN) {
+        const u32 sw = (u32)(((u64)w * pct + 50u) / 100u);
+        const u32 sh = (u32)(((u64)h * pct + 50u) / 100u);
+        if (sw <= 4096u && sh <= 4096u) {
+            *hw = sw; *hh = sh;
+            return 1;
+        }
+    }
+    *hw = w; *hh = h;
+    return 0;
+}
+
+/* PS3RECOMP_HITCH_DIAG=<ms> (default 0): zero-overhead-when-smooth per-frame
+ * stutter flight recorder. Accumulates cheap counters per frame and prints one
+ * diagnostic line whenever a frame's wall time exceeds the threshold. */
+static struct {
+    int thresh_ms;          /* -1 unset, 0 off, >0 threshold in ms */
+    unsigned long long last_flip_ns;
+    u32 draws, pipe_crt, tex_new, tex_up, surf_crt, zsnap, cube, wcb;
+    unsigned long long pipe_crt_ns, tex_ns, draw_ns, wcb_ns;
+} s_hitch;
+static int eng_hitch_diag_ms(void)
+{
+    if (s_hitch.thresh_ms == 0) return 0;
+    if (s_hitch.thresh_ms < 0) {
+        const char* e = getenv("PS3RECOMP_HITCH_DIAG");
+        int v = (e && *e) ? atoi(e) : 0;
+        s_hitch.thresh_ms = v > 0 ? v : 0;
+    }
+    return s_hitch.thresh_ms;
+}
+static void eng_hitch_frame_done(void)
+{
+    const int th = eng_hitch_diag_ms();
+    if (!th) return;
+    const unsigned long long now = rsx_wprof_now();
+    if (s_hitch.last_flip_ns && now > s_hitch.last_flip_ns) {
+        const double dt_ms = (double)(now - s_hitch.last_flip_ns) / 1e6;
+        if (dt_ms >= (double)th) {
+            fprintf(stderr,
+                    "[hitch] frame=%u dt=%.1fms | draws=%u pipecrt=%u(%.1fms) "
+                    "texnew=%u texup=%u surf=%u zsnap=%u cube=%u wcb=%u(%.1fms) "
+                    "| tex=%.1fms draw=%.1fms\n",
+                    g.frames, dt_ms, s_hitch.draws,
+                    s_hitch.pipe_crt, (double)s_hitch.pipe_crt_ns / 1e6,
+                    s_hitch.tex_new, s_hitch.tex_up, s_hitch.surf_crt,
+                    s_hitch.zsnap, s_hitch.cube, s_hitch.wcb,
+                    (double)s_hitch.wcb_ns / 1e6,
+                    (double)s_hitch.tex_ns / 1e6,
+                    (double)s_hitch.draw_ns / 1e6);
+        }
+    }
+    s_hitch.last_flip_ns = now;
+    s_hitch.draws = s_hitch.pipe_crt = s_hitch.tex_new = s_hitch.tex_up = 0;
+    s_hitch.surf_crt = s_hitch.zsnap = s_hitch.cube = s_hitch.wcb = 0;
+    s_hitch.pipe_crt_ns = s_hitch.tex_ns = s_hitch.draw_ns = s_hitch.wcb_ns = 0;
 }
 
 static void eng_tbloom_rebuild(void)
@@ -1804,6 +1885,7 @@ static unsigned long long eng_wcb_now_ns(void)
 /* One copy finished: count it against its target and trigger. */
 static void eng_wcb_attr_note(int depth, u32 slot, u64 bytes, u64 ns)
 {
+    if (s_hitch.thresh_ms > 0) { s_hitch.wcb++; s_hitch.wcb_ns += ns; }
     if (ps3_trace_on())
         ps3_trace_instant(PS3_TR_WCB_DONE, (uint32_t)(bytes >> 10), (uint32_t)(ns / 1000u));
     if (!s_wcb.attr_on) return;
@@ -2406,12 +2488,15 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     }
 
     eng_mt_sync();
+    u32 host_w = want_w, host_h = want_h;
+    const int scaled = eng_scale_target_dim(location, want_w, want_h, &host_w, &host_h);
     u32 seed_row = 0;
     const uint64_t _tr = ps3_trace_begin();
-    const void* seed = eng_surface_seed(location, offset, want_w, want_h,
-                                        want_fmt, &seed_row);
+    const void* seed = scaled ? NULL : eng_surface_seed(location, offset, want_w, want_h,
+                                                        want_fmt, &seed_row);
     const u32 handle = g.be->color_target_create(g.be->user, want_fmt,
-                                                 want_w, want_h, seed, seed_row);
+                                                 host_w, host_h, seed, seed_row);
+    s_hitch.surf_crt++;
     if (_tr) ps3_trace_end(_tr, PS3_TR_SURFACE_CREATE,
                            (want_w & 0xFFFFu) | (want_h << 16), (uint32_t)want_fmt);
     if (!handle)
@@ -2424,7 +2509,8 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     s->location = location; s->offset = offset;
     s_tex_gen++;
     s_target_gen++;
-    s->w = want_w; s->h = want_h; s->fmt = want_fmt; s->aa_grid = aa_grid;
+    s->w = want_w; s->h = want_h; s->host_w = host_w; s->host_h = host_h;
+    s->fmt = want_fmt; s->aa_grid = aa_grid;
     s->handle = handle;
     s->color_serial = 0;
     s->last_write_serial = 0;
@@ -3054,7 +3140,9 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     }
 
     eng_mt_sync();
-    const u32 handle = g.be->depth_target_create(g.be->user, want_w, want_h);
+    u32 host_w = want_w, host_h = want_h;
+    eng_scale_target_dim(location, want_w, want_h, &host_w, &host_h);
+    const u32 handle = g.be->depth_target_create(g.be->user, host_w, host_h);
     if (!handle)
         return (!evicted && slot < g.n_zdepths && g.zdepths[slot].handle) ? slot : ENG_INVALID;
 
@@ -3070,6 +3158,7 @@ static u32 eng_zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
     s_tex_gen++;
     s_target_gen++;
     z->w = want_w; z->h = want_h;
+    z->host_w = host_w; z->host_h = host_h;
     z->handle = handle;
     z->snapshot = 0;
     z->cleared = 0;
@@ -3161,11 +3250,14 @@ static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
      * copy already does). */
     const u32 w = (tex_w && tex_w < z->w) ? tex_w : z->w;
     const u32 h = (tex_h && tex_h < z->h) ? tex_h : z->h;
-    if (z->snapshot_valid && z->snapshot && z->snap_w == w && z->snap_h == h)
+    const u32 snap_w = (z->host_w && z->host_w != z->w) ? (u32)(((u64)w * z->host_w + z->w / 2u) / z->w) : w;
+    const u32 snap_h = (z->host_h && z->host_h != z->h) ? (u32)(((u64)h * z->host_h + z->h / 2u) / z->h) : h;
+    if (z->snapshot_valid && z->snapshot && z->snap_w == snap_w && z->snap_h == snap_h)
         return z->snapshot;
     if (!g.be->depth_snapshot) return 0;
     eng_mt_sync();
-    const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, w, h);
+    s_hitch.zsnap++;
+    const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, snap_w, snap_h);
     if (!tex) return 0;
     /* The stale copy goes. A depth clear invalidates the snapshot and the
      * next read takes a new one, so a shadow map cleared and read every frame
@@ -3176,8 +3268,8 @@ static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
     if (z->snapshot && z->snapshot != tex && g.be->texture_release)
         g.be->texture_release(g.be->user, z->snapshot);
     z->snapshot = tex;
-    z->snap_w = w;
-    z->snap_h = h;
+    z->snap_w = snap_w;
+    z->snap_h = snap_h;
     z->snapshot_valid = 1;
     return tex;
 }
@@ -3220,14 +3312,16 @@ static u32 eng_zdepth_as_color(u32 slot, const rsx_dsp_texture* t)
     if (!t->width || !t->height || t->width > used_w || t->height > used_h ||
         t->pitch != z->pitch)
         return 0;
+    const u32 conv_w = (z->host_w && z->host_w != z->w) ? (u32)(((u64)t->width * z->host_w + z->w / 2u) / z->w) : t->width;
+    const u32 conv_h = (z->host_h && z->host_h != z->h) ? (u32)(((u64)t->height * z->host_h + z->h / 2u) / z->h) : t->height;
     if (!z->conv || z->conv_serial != z->depth_serial || z->conv_fmt != base_fmt ||
-        z->conv_w != t->width || z->conv_h != t->height) {
-        const u32 tex = g.be->depth_as_color(g.be->user, z->handle, t->width, t->height,
+        z->conv_w != conv_w || z->conv_h != conv_h) {
+        const u32 tex = g.be->depth_as_color(g.be->user, z->handle, conv_w, conv_h,
                                              base_fmt);
         if (!tex) return 0;
-        if (z->conv) g.be->texture_release(g.be->user, z->conv);
+        if (z->conv && z->conv != tex) g.be->texture_release(g.be->user, z->conv);
         z->conv = tex;
-        z->conv_w = t->width; z->conv_h = t->height; z->conv_fmt = base_fmt;
+        z->conv_w = conv_w; z->conv_h = conv_h; z->conv_fmt = base_fmt;
         z->conv_serial = z->depth_serial;
     }
     return g.be->surface_view(g.be->user, z->conv, t->remap & 0xFFFFu, t->format);
@@ -3513,10 +3607,12 @@ static u32 eng_texture_upload_work(u32 location, u32 offset, u32 fmt, u32 w, u32
      * only has one image to judge here. */
     if (!cube && depth <= 1) eng_tex_layout_probe(src, fmt, lv, nlv);
 
+    const unsigned long long h_t0 = s_hitch.thresh_ms > 0 ? rsx_wprof_now() : 0;
     eng_mt_sync();
     const u32 handle = into ? into
         : g.be->texture_create(g.be->user, eng_texfmt(lv[0].tl.fmt), w, h, nlv, faces, remap, fmt);
     if (!handle) { s_tex_miss_reason = RSX_TEX_MISS_OTHER; return 0; }
+    if (h_t0) { if (into) s_hitch.tex_up++; else s_hitch.tex_new++; }
 
     for (u32 f = 0; f < faces; f++) {
         const u8* face = src + (size_t)f * face_stride;
@@ -3563,6 +3659,7 @@ static u32 eng_texture_upload_work(u32 location, u32 offset, u32 fmt, u32 w, u32
                                  g.tex_staging, tl->dst_row_bytes, tl->rows);
         }
     }
+    if (h_t0) s_hitch.tex_ns += rsx_wprof_now() - h_t0;
     return handle;
 }
 
@@ -5450,10 +5547,12 @@ static u64 eng_pipe_fingerprint(const u8* vp, u32 vp_bytes,
                                 const u8* fp, u32 fp_size, int fixed,
                                 const rsx_vertex_layout_plan* layout,
                                 const rsx_be_render_state* rs,
-                                rsx_be_format rt_fmt, u32 rt_count)
+                                rsx_be_format rt_fmt, u32 rt_count,
+                                u32 target_res_pct)
 {
     u64 h = 1469598103934665603ull;
     h = eng_mix64(h, fixed ? 1ull : 0ull);
+    if (target_res_pct > 100u) h = eng_mix64(h, (u64)target_res_pct << 48);
     if (!fixed) {
         h = eng_vp_hash(vp, vp_bytes, h);
         if (fp && fp_size) {
@@ -5556,7 +5655,8 @@ static u32 eng_pipeline_get(const u8* vp_uc, u32 vp_instrs,
                             const u8* fp_uc, u32 fp_size, int fixed,
                             const rsx_vertex_layout_plan* layout,
                             const rsx_be_render_state* rs,
-                            rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
+                            rsx_be_format rt_fmt, u32 rt_count,
+                            u32 target_res_pct, int* out_fixed,
                             u32* out_tex_used, u64* out_fp_hash)
 {
     *out_fixed = 1;
@@ -5572,7 +5672,8 @@ static u32 eng_pipeline_get(const u8* vp_uc, u32 vp_instrs,
     if (s_pipe_memo) {
         pipe_fp = eng_pipe_fingerprint(vp_uc, fixed ? 0 : vp_instrs * 16u,
                                        fp_uc, fixed ? 0 : fp_size, fixed,
-                                       layout, rs, rt_fmt, rt_count);
+                                       layout, rs, rt_fmt, rt_count,
+                                       target_res_pct);
         eng_pipe_memo* memo = eng_pipe_memo_find(pipe_fp);
         if (memo) {
             s_pipe_hits++;
@@ -5683,11 +5784,13 @@ static u32 eng_pipeline_get(const u8* vp_uc, u32 vp_instrs,
         key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
         if (unnorm_mask) key = eng_fnv1a(unnorm_dim, sizeof unnorm_dim, key);
         if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
+        if (target_res_pct > 100u) key = eng_fnv1a(&target_res_pct, sizeof target_res_pct, key);
         /* PS3RECOMP_FP_AA bakes the sample grid into the generated shader. */
         if (rsx_fp_aa_enabled()) {
             static const u32 aa_tag = 0x41414647u;   /* "GFAA" */
             key = eng_fnv1a(&aa_tag, sizeof aa_tag, key);
             if (wpos_scaled) key = eng_fnv1a(wpos_grid, sizeof wpos_grid, key);
+        if (target_res_pct > 100u) key = eng_fnv1a(&target_res_pct, sizeof target_res_pct, key);
         }
         /* PS3RECOMP_FP_TXD changes the generated program (a TXD gamma program
          * that used to be rejected now translates), so a live flip must not
@@ -5761,6 +5864,9 @@ static u32 eng_pipeline_get(const u8* vp_uc, u32 vp_instrs,
         if (fi > 0 && wpos_scaled &&
             rsx_fp_apply_wpos_grid(s_ps_hlsl, sizeof s_ps_hlsl, wpos_grid[0], wpos_grid[1]) < 0)
             fi = -1;
+        if (fi > 0 && target_res_pct > 100u &&
+            rsx_fp_apply_wpos_scale(s_ps_hlsl, sizeof s_ps_hlsl, target_res_pct) < 0)
+            fi = -1;
         if (fi > 0 && rsx_fp_apply_unnorm_scale(s_ps_hlsl, sizeof s_ps_hlsl, unnorm_mask,
                                                 (const u32 (*)[3])unnorm_dim, cube_mask,
                                                 vol_mask) < 0)
@@ -5777,9 +5883,11 @@ static u32 eng_pipeline_get(const u8* vp_uc, u32 vp_instrs,
         wp2_add(WPROF2_PIPE_DECOMPILE, wp2_decompile);
         const unsigned long long wp2_create = wp2_t0();
         eng_mt_sync();
+        const unsigned long long h_t0 = s_hitch.thresh_ms > 0 ? rsx_wprof_now() : 0;
         if (g.be->set_pipeline_key) g.be->set_pipeline_key(g.be->user, key);
         handle = g.be->pipeline_create(g.be->user, s_vs_hlsl, s_ps_hlsl, rs,
                                        layout, layout->stride, rt_fmt, rt_count);
+        if (h_t0) { s_hitch.pipe_crt++; s_hitch.pipe_crt_ns += rsx_wprof_now() - h_t0; }
         wp2_add(WPROF2_PIPE_CREATE, wp2_create);
     } else {
         wp2_add(WPROF2_PIPE_DECOMPILE, wp2_decompile);
@@ -7052,7 +7160,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                                             cd.w, cd.h,
                                                             t.remap & 0xFFFFu,
                                                             t.format);
-                    if (cube) { textures[u] = cube; s_tex_c_cube++; continue; }
+                    if (cube) { textures[u] = cube; s_tex_c_cube++; s_hitch.cube++; continue; }
                 }
                 /* A face is being rewritten (its target was recreated) or has
                  * not been rendered yet this scene. Keep the last complete
@@ -9129,11 +9237,15 @@ static void sink_end_work(void* user, const rsx_dispatch* r)
     u32 tex_used = 0;
     u64 fp_hash = 0;
     if (wp) wp_t0 = rsx_wprof_now();
+    const u32 target_res_pct =
+        (g.surfaces[target].host_w && g.surfaces[target].host_w != g.surfaces[target].w)
+            ? eng_res_scale_pct() : 100u;
     const u32 pipeline = eng_pipeline_get(draw_vp_uc, draw_vp_instrs,
                                           draw_fp_uc, draw_fp_size, draw_fixed,
                                           &layout, &rs,
                                           eng_surface_format(sf.color_format),
-                                          n_targets, &pipeline_is_fixed, &tex_used,
+                                          n_targets, target_res_pct,
+                                          &pipeline_is_fixed, &tex_used,
                                           &fp_hash);
     if (wp) wprof_phase(RSX_WPROF_PIPE, rsx_wprof_now() - wp_t0);
     { const unsigned long long w2 = wp2_t0();
@@ -9240,6 +9352,22 @@ static void sink_end_work(void* user, const rsx_dispatch* r)
 
     u32 sc[4];
     eng_scissor_rect(&sf, g.surfaces[target].w, g.surfaces[target].h, sc);
+    float W_host = W, H_host = H;
+    if (g.surfaces[target].host_w && g.surfaces[target].host_w != g.surfaces[target].w) {
+        const float sx = (float)g.surfaces[target].host_w / (float)g.surfaces[target].w;
+        const float sy = (float)g.surfaces[target].host_h / (float)g.surfaces[target].h;
+        W_host = W * sx;
+        H_host = H * sy;
+        sc[0] = (u32)(sc[0] * sx);
+        sc[1] = (u32)(sc[1] * sy);
+        sc[2] = (u32)(sc[2] * sx + 0.5f);
+        sc[3] = (u32)(sc[3] * sy + 0.5f);
+        if (sc[0] > g.surfaces[target].host_w) sc[0] = g.surfaces[target].host_w;
+        if (sc[1] > g.surfaces[target].host_h) sc[1] = g.surfaces[target].host_h;
+        if (sc[0] + sc[2] > g.surfaces[target].host_w) sc[2] = g.surfaces[target].host_w - sc[0];
+        if (sc[1] + sc[3] > g.surfaces[target].host_h) sc[3] = g.surfaces[target].host_h - sc[1];
+    }
+    s_hitch.draws++;
     u32 stencil_ref = rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC_REF) & 0xFFu;
     int has_bounds = g.be->set_depth_bounds != NULL;
     float bounds[2] = { 0, 0 };
@@ -9333,8 +9461,8 @@ static void sink_end_work(void* user, const rsx_dispatch* r)
         memcpy(p->samplers, samplers, sizeof p->samplers);
         memcpy(p->vtextures, vtextures, sizeof p->vtextures);
         memcpy(p->vsamplers, vsamplers, sizeof p->vsamplers);
-        p->W = W;
-        p->H = H;
+        p->W = W_host;
+        p->H = H_host;
         memcpy(p->sc, sc, sizeof p->sc);
         p->stencil = stencil_ref;
         p->has_bounds = (u32)has_bounds;
@@ -9439,7 +9567,7 @@ mt_done:
     g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
-    g.be->set_viewport(g.be->user, 0.0f, 0.0f, W, H);
+    g.be->set_viewport(g.be->user, 0.0f, 0.0f, W_host, H_host);
     g.be->set_scissor(g.be->user, sc[0], sc[1], sc[2], sc[3]);
     g.be->set_stencil_ref(g.be->user, stencil_ref);
     if (g.be->set_depth_bounds) {
@@ -9814,6 +9942,7 @@ static void eng_present(u32 buffer_id)
     pd_present(target);
     g.last_present_surface = target;
     g.be->present(g.be->user, g.surfaces[target].handle);
+    eng_hitch_frame_done();
     g.frames++;
     rsx_tex_miss_frame(stderr, g.frames);
     g.last_guest_draws = g.guest_draws;
@@ -9936,6 +10065,9 @@ int rsx_draw_engine_init(u32 width, u32 height)
     s_texmemo_local = -1;
     s_texcache_on = -1;
     s_tbloom_on = -1;
+    s_res_scale_pct = -1;
+    memset(&s_hitch, 0, sizeof s_hitch);
+    s_hitch.thresh_ms = -1;
     memset(s_tbloom, 0, sizeof s_tbloom);
     memset(s_surf_idx, 0, sizeof s_surf_idx);
     memset(s_zdep_idx, 0, sizeof s_zdep_idx);

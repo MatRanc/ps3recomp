@@ -310,10 +310,12 @@ static int K(cull_d080)(uint8_t* ls, uint32_t r3, uint32_t r4, uint32_t r5,
     const int fast_cmp = CULL_HAS_DAZ && (_mm_movemask_epi8(any_huge) == 0);
 
     /* Phase 2: Cull & compact triangles (4 at a time, matching 0xD4A8/0xD540). */
+    const int no_subpix = c690_no_subpixel_cull();
     const __m128i cull_flip_v = _mm_set1_epi32(b1 > 0 ? (int)0x80000000u : 0);
     const __m128i disable_near_v = _mm_set1_epi32(b2 > 0 ? -1 : 0);
     const int disable_bf = ((int32_t)r7 > 0) && ((int8_t)ls[r7] > 0);
-    const __m128i subpix_mask_v = _mm_set1_epi32(b0 > 0 ? -1 : -2);
+    const int subpix_mask_i = (b0 > 0 || no_subpix >= 1) ? -1 : -2;
+    const __m128i subpix_mask_v = _mm_set1_epi32(subpix_mask_i);
     const u128 c_1_32 = soa_bc(0x3D000000u);
     const u128 c_2m23 = soa_bc(0x34000000u);
     const u128 c_2m46 = soa_bc(0x28800000u);
@@ -334,7 +336,7 @@ static int K(cull_d080)(uint8_t* ls, uint32_t r3, uint32_t r4, uint32_t r5,
         const __m256 c_2m23_8 = _mm256_castsi256_ps(_mm256_set1_epi32(0x34000000));
         const __m256 c_2m46_8 = _mm256_castsi256_ps(_mm256_set1_epi32(0x28800000));
         const __m256 sign8_f = _mm256_castsi256_ps(_mm256_set1_epi32((int)0x80000000u));
-        const __m256i subpix_mask8 = _mm256_set1_epi32(b0 > 0 ? -1 : -2);
+        const __m256i subpix_mask8 = _mm256_set1_epi32(subpix_mask_i);
         const __m256i cull_flip8 = _mm256_set1_epi32(b1 > 0 ? (int)0x80000000u : 0);
         const __m256i disable_near8 = _mm256_set1_epi32(b2 > 0 ? -1 : 0);
         const __m256i all_ones8 = _mm256_set1_epi32(-1);
@@ -394,13 +396,6 @@ static int K(cull_d080)(uint8_t* ls, uint32_t r3, uint32_t r4, uint32_t r5,
             const __m256 xmax_p = _mm256_add_ps(xmax, c_1_32_8);
             const __m256 ymax_p = _mm256_add_ps(ymax, c_1_32_8);
 
-            const __m256i q_xmin = soa_cflts256_172(xmin);
-            const __m256i q_xmax = _mm256_and_si256(soa_cflts256_172(xmax_p), subpix_mask8);
-            const __m256i q_ymin = soa_cflts256_172(ymin);
-            const __m256i q_ymax = _mm256_and_si256(soa_cflts256_172(ymax_p), subpix_mask8);
-            const __m256i sub_ok = _mm256_and_si256(_mm256_sub_epi32(q_xmin, q_xmax),
-                                                    _mm256_sub_epi32(q_ymin, q_ymax));
-
             const __m256 dx10 = _mm256_sub_ps(x1, x0);
             const __m256 dx20 = _mm256_sub_ps(x2, x0);
             const __m256 dy10 = _mm256_sub_ps(y1, y0);
@@ -412,7 +407,16 @@ static int K(cull_d080)(uint8_t* ls, uint32_t r3, uint32_t r4, uint32_t r5,
             const __m256 det = _mm256_fmadd_ps(dx20, dy10, _mm256_fnmadd_ps(dy20, dx10, eps));
 
             const __m256i degen = _mm256_cmpeq_epi32(_mm256_castps_si256(det), _mm256_castps_si256(eps));
-            const __m256i degen_sub = _mm256_or_si256(degen, _mm256_andnot_si256(sub_ok, all_ones8));
+            __m256i degen_sub = degen;
+            if (no_subpix < 2) {
+                const __m256i q_xmin = soa_cflts256_172(xmin);
+                const __m256i q_xmax = _mm256_and_si256(soa_cflts256_172(xmax_p), subpix_mask8);
+                const __m256i q_ymin = soa_cflts256_172(ymin);
+                const __m256i q_ymax = _mm256_and_si256(soa_cflts256_172(ymax_p), subpix_mask8);
+                const __m256i sub_ok = _mm256_and_si256(_mm256_sub_epi32(q_xmin, q_xmax),
+                                                        _mm256_sub_epi32(q_ymin, q_ymax));
+                degen_sub = _mm256_or_si256(degen, _mm256_andnot_si256(sub_ok, all_ones8));
+            }
             __m256i bf = disable_bf ? _mm256_setzero_si256() : _mm256_xor_si256(_mm256_castps_si256(det), cull_flip8);
 
             const __m256i all_gt = _mm256_and_si256(_mm256_and_si256(gt0, gt1), gt2);
@@ -532,16 +536,6 @@ static int K(cull_d080)(uint8_t* ls, uint32_t r3, uint32_t r4, uint32_t r5,
         const u128 xmax_p = FA(xmax, c_1_32);
         const u128 ymax_p = FA(ymax, c_1_32);
 
-        /* Subpixel cull via paired AVX2 cflts(..., 172). */
-        const __m256i q_x = soa_cflts256_172(_mm256_set_m128(soa_ps(xmax_p), soa_ps(xmin)));
-        const __m256i q_y = soa_cflts256_172(_mm256_set_m128(soa_ps(ymax_p), soa_ps(ymin)));
-        const __m128i q_xmin = _mm256_castsi256_si128(q_x);
-        const __m128i q_xmax = _mm_and_si128(_mm256_extracti128_si256(q_x, 1), subpix_mask_v);
-        const __m128i q_ymin = _mm256_castsi256_si128(q_y);
-        const __m128i q_ymax = _mm_and_si128(_mm256_extracti128_si256(q_y, 1), subpix_mask_v);
-        const __m128i sub_ok = _mm_and_si128(_mm_sub_epi32(q_xmin, q_xmax),
-                                             _mm_sub_epi32(q_ymin, q_ymax));
-
         /* Signed area / backface / zero-area epsilon (pivoted at v0: sr51=v1, sr54=v0, sr52=v2). */
         const u128 dx10 = FS(x1, x0);
         const u128 dx20 = FS(x2, x0);
@@ -556,7 +550,19 @@ static int K(cull_d080)(uint8_t* ls, uint32_t r3, uint32_t r4, uint32_t r5,
         const u128 det = FMA(dx20, dy10, FNMS(dy20, dx10, eps));
 
         const __m128i degen = _mm_cmpeq_epi32(soa_m(det), soa_m(eps));
-        const __m128i degen_sub = _mm_or_si128(degen, _mm_andnot_si128(sub_ok, _mm_set1_epi32(-1)));
+        __m128i degen_sub = degen;
+        if (no_subpix < 2) {
+            /* Subpixel cull via paired AVX2 cflts(..., 172). */
+            const __m256i q_x = soa_cflts256_172(_mm256_set_m128(soa_ps(xmax_p), soa_ps(xmin)));
+            const __m256i q_y = soa_cflts256_172(_mm256_set_m128(soa_ps(ymax_p), soa_ps(ymin)));
+            const __m128i q_xmin = _mm256_castsi256_si128(q_x);
+            const __m128i q_xmax = _mm_and_si128(_mm256_extracti128_si256(q_x, 1), subpix_mask_v);
+            const __m128i q_ymin = _mm256_castsi256_si128(q_y);
+            const __m128i q_ymax = _mm_and_si128(_mm256_extracti128_si256(q_y, 1), subpix_mask_v);
+            const __m128i sub_ok = _mm_and_si128(_mm_sub_epi32(q_xmin, q_xmax),
+                                                 _mm_sub_epi32(q_ymin, q_ymax));
+            degen_sub = _mm_or_si128(degen, _mm_andnot_si128(sub_ok, _mm_set1_epi32(-1)));
+        }
         __m128i bf = disable_bf ? _mm_setzero_si128() : _mm_xor_si128(soa_m(det), cull_flip_v);
 
         /* Near/far frustum + partial-near guard (suppresses backface only). */

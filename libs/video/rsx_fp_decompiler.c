@@ -1886,6 +1886,33 @@ int rsx_fp_apply_wpos_grid(char* hlsl, u32 capacity, u32 sx, u32 sy)
     return 1;
 }
 
+int rsx_fp_apply_wpos_scale(char* hlsl, u32 capacity, u32 res_pct)
+{
+    static const char wpos_read[] = "_rsx_wpos(input.position)";
+    static const char* const entries[] = { "main(PSInput input) : SV_TARGET {\n",
+                                           "main(PSInput input) {\n" };
+    if (!hlsl || !capacity || res_pct < 100u) return -1;
+    if (res_pct == 100u) return 0;
+    size_t len = 0;
+    while (len < capacity && hlsl[len]) ++len;
+    if (len == capacity) return -1;
+    if (!strstr(hlsl, wpos_read)) return 0;
+    char* body = NULL;
+    for (size_t i = 0; i < sizeof entries / sizeof entries[0] && !body; ++i) {
+        char* at = strstr(hlsl, entries[i]);
+        if (at) body = at + strlen(entries[i]);
+    }
+    if (!body) return -1;
+    char line[128];
+    const double inv = 100.0 / (double)res_pct;
+    const int n = snprintf(line, sizeof line,
+        "    input.position.xy *= %.9f;\n", inv);
+    if (n < 0 || (size_t)n >= sizeof line || len + (size_t)n + 1 > capacity) return -1;
+    memmove(body + n, body, len - (size_t)(body - hlsl) + 1);
+    memcpy(body, line, (size_t)n);
+    return 1;
+}
+
 /* NV4097_SET_SHADER_PACKER accepts any nonzero value. Floating surfaces and
  * 32-bit exports bypass the integer framebuffer's RGB transfer function. */
 int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format)

@@ -134,6 +134,31 @@ SOA_INL u128 ap_fi(u128 a, u128 b)
     return soa_u(_mm_andnot_si128(_mm_and_si128(huge, _mm_set1_epi32(0x3FF)), e));
 }
 
+/* PS3RECOMP_C690_NO_SUBPIXEL_CULL: adjust Edge's 720p pixel-center sample-grid
+ * reject inside 0xD080 while keeping frustum, near/far, backface, and
+ * zero-area culling intact. Eliminates pin-holes in player eyes, ears, faces,
+ * and caps without the -7.6 fps cost of full cull bypass or occluder artifacts.
+ *   0 = original 720p 1.0-px grid (subpix_mask = -2)
+ *   1 = 2x (1440p) 0.5-px grid (subpix_mask = -1, zero extra instructions)
+ *   2 = disable sub-pixel grid check entirely (for >=4K)
+ * Default: 1 when PS3RECOMP_RES_SCALE > 100 (2 when >= 250), else 0. */
+static int c690_no_subpixel_cull(void)
+{
+    static int cached = -1;
+    if (__builtin_expect(cached < 0, 0)) {
+        const char* e = getenv("PS3RECOMP_C690_NO_SUBPIXEL_CULL");
+        if (e && *e) {
+            int v = atoi(e);
+            cached = (v < 0) ? 0 : (v > 2 ? 2 : v);
+        } else {
+            const char* rs = getenv("PS3RECOMP_RES_SCALE");
+            int pct = (rs && *rs) ? atoi(rs) : 100;
+            cached = (pct >= 250) ? 2 : (pct > 100 ? 1 : 0);
+        }
+    }
+    return cached;
+}
+
 #define K(n) soa0_##n
 #define FA spu_fa
 #define FS spu_fs
