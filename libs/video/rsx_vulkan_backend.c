@@ -4374,7 +4374,10 @@ typedef struct vk_e2_state {
     u32          vs_bytes, ps_bytes;
     int          vs_ranged;           /* only vs_lo..+vs_n rows and the tail are live */
     u32          vs_lo, vs_n, vs_tail_off, vs_tail_bytes;
-    u8*          ucpu;                /* the constants, in the shared UBO's layout */
+    const u8*    vs_src;              /* direct pointer to caller's VS constant rows/buffer */
+    const u8*    ps_src;              /* direct pointer to caller's PS constant buffer */
+    u8           vs_tail_buf[64];     /* small viewport tail copied by value */
+    u8*          ucpu;                /* fallback zero-initialized staging buffer */
     u32          tex[RSX_BE_MAX_TEXTURES];
     rsx_be_sampler_desc samp[RSX_BE_MAX_TEXTURES];
     u32          tex_mask;
@@ -5198,21 +5201,23 @@ static void vk_eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     vk_bind_user(user);
     s_e2.vs_ranged = 0;
+    s_e2.vs_src = NULL;
     if (!s_g.on || !data || !vk_eng_ucpu()) { s_e2.vs_bytes = 0; return; }
     const u32 cap = (u32)s_g.ps_off;
     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 2u)) { VK_LOG("engine: VS constants truncated\n"); s_e2.warned |= 2u; } }
-    memcpy(s_e2.ucpu, data, bytes);
+    s_e2.vs_src = (const u8*)data;
     s_e2.vs_bytes = bytes;
 }
-/* The rows the vertex program reads and the viewport tail, copied without
- * comparing; the rest of the block is never read. Ported from the inFAMOUS 2
- * port (github.com/ThiagoFraga761/infamous2-pc, MIT). */
+/* The rows the vertex program reads and the viewport tail, copied straight from
+ * the caller's live constant array into the Vulkan UBO at draw time (avoids a
+ * redundant staging memcpy into s_e2.ucpu on every draw). */
 static void vk_eng_bind_vs_constants_range(void* user, const void* rows, u32 first, u32 count,
                                            const void* tail, u32 tail_bytes, u32 total_bytes)
 {
     vk_bind_user(user);
     const u32 cap = (u32)s_g.ps_off;
     s_e2.vs_ranged = 0;
+    s_e2.vs_src = NULL;
     if (!s_g.on || !rows || !vk_eng_ucpu()) { s_e2.vs_bytes = 0; return; }
     /* The engine's block always fits the VPConst slot (VK_VPCONST_BYTES). */
     if (total_bytes > cap || tail_bytes > total_bytes ||
@@ -5222,8 +5227,13 @@ static void vk_eng_bind_vs_constants_range(void* user, const void* rows, u32 fir
         return;
     }
     const u32 tail_off = total_bytes - tail_bytes;
-    memcpy(s_e2.ucpu + first * 16u, (const u8*)rows + first * 16u, count * 16u);
-    memcpy(s_e2.ucpu + tail_off, tail, tail_bytes);
+    if (tail_bytes <= sizeof(s_e2.vs_tail_buf)) {
+        s_e2.vs_src = (const u8*)rows;
+        if (tail_bytes) memcpy(s_e2.vs_tail_buf, tail, tail_bytes);
+    } else {
+        memcpy(s_e2.ucpu + first * 16u, (const u8*)rows + first * 16u, count * 16u);
+        memcpy(s_e2.ucpu + tail_off, tail, tail_bytes);
+    }
     s_e2.vs_bytes = total_bytes;
     s_e2.vs_ranged = 1;
     s_e2.vs_lo = first; s_e2.vs_n = count;
@@ -5232,17 +5242,27 @@ static void vk_eng_bind_vs_constants_range(void* user, const void* rows, u32 fir
 /* The VS block into the UBO slice the draw reads. */
 static void vk_eng_put_vs_constants(u8* dst, u32 vsb)
 {
-    if (!s_e2.vs_ranged) { memcpy(dst, s_e2.ucpu, vsb); return; }
+    if (!s_e2.vs_ranged) {
+        const u8* src = (s_e2.vs_bytes && s_e2.vs_src) ? s_e2.vs_src : s_e2.ucpu;
+        memcpy(dst, src, vsb);
+        return;
+    }
+    if (s_e2.vs_src) {
+        memcpy(dst + s_e2.vs_lo * 16u, s_e2.vs_src + s_e2.vs_lo * 16u, s_e2.vs_n * 16u);
+        if (s_e2.vs_tail_bytes) memcpy(dst + s_e2.vs_tail_off, s_e2.vs_tail_buf, s_e2.vs_tail_bytes);
+        return;
+    }
     memcpy(dst + s_e2.vs_lo * 16u, s_e2.ucpu + s_e2.vs_lo * 16u, s_e2.vs_n * 16u);
     memcpy(dst + s_e2.vs_tail_off, s_e2.ucpu + s_e2.vs_tail_off, s_e2.vs_tail_bytes);
 }
 static void vk_eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 {
     vk_bind_user(user);
+    s_e2.ps_src = NULL;
     if (!s_g.on || !data || !vk_eng_ucpu()) { s_e2.ps_bytes = 0; return; }
     const u32 cap = (u32)(s_g.ubo.size - s_g.ps_off);
     if (bytes > cap) { bytes = cap; if (!(s_e2.warned & 4u)) { VK_LOG("engine: PS constants truncated\n"); s_e2.warned |= 4u; } }
-    memcpy(s_e2.ucpu + s_g.ps_off, data, bytes);
+    s_e2.ps_src = (const u8*)data;
     s_e2.ps_bytes = bytes;
 }
 static void vk_eng_bind_textures(void* user, const u32* textures,
@@ -6040,7 +6060,9 @@ static int vk_eng_draw_from(rsx_topology topology, const void* vertices,
                 if (set) {
                     s_eb.raw_vb_head = rh; s_eb.ib_head = ih; s_eb.ub_head = uh;
                     vk_eng_put_vs_constants((u8*)s_eb.ub.ptr + uvs, vsb);
-                    memcpy((u8*)s_eb.ub.ptr + ups, vk_eng_ucpu() + s_g.ps_off, psb);
+                    memcpy((u8*)s_eb.ub.ptr + ups,
+                           (s_e2.ps_bytes && s_e2.ps_src) ? s_e2.ps_src : (vk_eng_ucpu() + s_g.ps_off),
+                           psb);
                     break;
                 }
             }
@@ -6082,7 +6104,9 @@ static int vk_eng_draw_from(rsx_topology topology, const void* vertices,
         ibuf = s_e2.indices.buf; ioff = 0; uvs = 0; ups = s_g.ps_off;
         if (!vk_eng_ucpu()) return 1;
         vk_eng_put_vs_constants((u8*)s_g.ubo.ptr, vsb);
-        memcpy((u8*)s_g.ubo.ptr + s_g.ps_off, s_e2.ucpu + s_g.ps_off, psb);
+        memcpy((u8*)s_g.ubo.ptr + s_g.ps_off,
+               (s_e2.ps_bytes && s_e2.ps_src) ? s_e2.ps_src : (s_e2.ucpu + s_g.ps_off),
+               psb);
         set = vk_eng_write_descriptors(P);
         if (!set) return 1;
         if (vk_begin()) return 1;

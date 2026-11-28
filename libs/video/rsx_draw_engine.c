@@ -5315,26 +5315,32 @@ static int s_vpc_force_full;
  * enabled unit, and reading the register file directly avoids twenty
  * memset+getter calls per draw. A disabled unit contributes nothing, which
  * is exactly what the key does. */
+static inline u64 eng_mix64(u64 h, u64 w)
+{
+    return (h ^ w) * 1099511628211ull;
+}
+
 static u64 eng_pipe_hash_texture_state(u64 h)
 {
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
         const u32 base = 0x1A00u + u * 0x20u;
         if (!(rsx_dsp_reg(&g.rsx, base + 0x0Cu) >> 31)) continue;
-        h = eng_fnv1a(&u, sizeof u, h);
-        for (u32 k = 0; k < 8; k++) {
-            const u32 w = rsx_dsp_reg(&g.rsx, base + k * 4u);
-            h = eng_fnv1a(&w, sizeof w, h);
-        }
         const u32 sz = rsx_dsp_reg(&g.rsx, 0x1840u + u * 4u);
-        h = eng_fnv1a(&sz, sizeof sz, h);
+        h = eng_mix64(h, ((u64)u << 32) | sz);
+        for (u32 k = 0; k < 8; k += 2) {
+            const u64 w = ((u64)rsx_dsp_reg(&g.rsx, base + k * 4u) << 32) |
+                          rsx_dsp_reg(&g.rsx, base + (k + 1u) * 4u);
+            h = eng_mix64(h, w);
+        }
     }
     for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
         const u32 base = 0x0900u + u * 0x20u;
         if (!(rsx_dsp_reg(&g.rsx, base + 0x0Cu) >> 31)) continue;
-        h = eng_fnv1a(&u, sizeof u, h);
-        for (u32 k = 0; k < 8; k++) {
-            const u32 w = rsx_dsp_reg(&g.rsx, base + k * 4u);
-            h = eng_fnv1a(&w, sizeof w, h);
+        h = eng_mix64(h, 0x100u + u);
+        for (u32 k = 0; k < 8; k += 2) {
+            const u64 w = ((u64)rsx_dsp_reg(&g.rsx, base + k * 4u) << 32) |
+                          rsx_dsp_reg(&g.rsx, base + (k + 1u) * 4u);
+            h = eng_mix64(h, w);
         }
     }
     return h;
@@ -5352,8 +5358,7 @@ static u64 eng_pipe_fingerprint(const u8* vp, u32 vp_bytes,
                                 rsx_be_format rt_fmt, u32 rt_count)
 {
     u64 h = 1469598103934665603ull;
-    const u32 fx = fixed ? 1u : 0u;
-    h = eng_fnv1a(&fx, sizeof fx, h);
+    h = eng_mix64(h, fixed ? 1ull : 0ull);
     if (!fixed) {
         h = eng_vp_hash(vp, vp_bytes, h);
         if (fp && fp_size) {
@@ -5371,18 +5376,12 @@ static u64 eng_pipe_fingerprint(const u8* vp, u32 vp_bytes,
      * cannot be the identity: the transform-constant upload window and the
      * immediate-vertex registers change on every group without touching the
      * pipeline, and including them turned every draw into a memo miss. */
-    u32 v = rsx_dsp_shader_control(&g.rsx);      h = eng_fnv1a(&v, sizeof v, h);
-    v = rsx_dsp_reg(&g.rsx, 0x1FECu);             h = eng_fnv1a(&v, sizeof v, h);
-    /* Colour format (srgb) and the antialias field (WPOS grid) both live in
-     * SURFACE_FORMAT; the full word is the conservative form. */
-    v = rsx_dsp_reg(&g.rsx, 0x0208u);             h = eng_fnv1a(&v, sizeof v, h);
-    v = rsx_dsp_reg(&g.rsx, 0x1FF8u);             h = eng_fnv1a(&v, sizeof v, h);
-    v = rsx_dsp_reg(&g.rsx, 0x1478u);             h = eng_fnv1a(&v, sizeof v, h);
+    h = eng_mix64(h, ((u64)rsx_dsp_shader_control(&g.rsx) << 32) | rsx_dsp_reg(&g.rsx, 0x1FECu));
+    h = eng_mix64(h, ((u64)rsx_dsp_reg(&g.rsx, 0x0208u) << 32) | rsx_dsp_reg(&g.rsx, 0x1FF8u));
+    h = eng_mix64(h, ((u64)rsx_dsp_reg(&g.rsx, 0x1478u) << 32) | ((u32)rt_fmt << 16) | rt_count);
     h = eng_pipe_hash_texture_state(h);
-    h = eng_fnv1a(layout, sizeof *layout, h);
+    h = eng_fnv1a_words(layout, sizeof *layout, h);
     h = rsx_draw_engine_hash_render_state(rs, h);
-    h = eng_fnv1a(&rt_fmt, sizeof rt_fmt, h);
-    h = eng_fnv1a(&rt_count, sizeof rt_count, h);
     return h;
 }
 
