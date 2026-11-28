@@ -2098,6 +2098,7 @@ int spu_have_function(uint32_t addr)
  * code owner is authoritative even if it has no lift at this LSA: falling
  * through would execute stale code registered under another image. Task and
  * unbounded overlay misses retain their existing primary-image fallback. */
+enum { SPU_OVERLAY_PENDING = 1, SPU_OVERLAY_VERIFIED, SPU_OVERLAY_REJECTED };
 static int spu_overlay_resident_verified(spu_context* ctx, unsigned slot);
 static int spu_overlay_source_enabled(unsigned index);
 static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa)
@@ -2316,17 +2317,27 @@ void spu_fncap_capture(const spu_context* ctx, uint32_t lsa)
     fprintf(stderr, "[fncap] captured lsa=0x%05X slot=%d -> %s\n", lsa, slot, fdir);
 }
 
-spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+static inline spu_lifted_fn spu_lifted_lookup_fast(const spu_context* ctx, uint32_t lsa)
 {
-    { static int s_fc = -1; if (s_fc < 0) s_fc = getenv("SPU_FN_CAPTURE") ? 1 : 0;
-      if (s_fc) spu_fncap_capture(ctx, lsa); }
-    { static int s_jc = -1; if (s_jc < 0) s_jc = getenv("SPU_JOB_LS_DUMP") ? 1 : 0;
-      if (s_jc && lsa == 0x135B8) spu_jobcap_probe(ctx, lsa); }
+    static int s_env_inited = 0;
+    static int s_env_diag = 0; /* bit 0: SPU_FN_CAPTURE, bit 1: SPU_JOB_LS_DUMP */
+    if (__builtin_expect(!s_env_inited, 0)) {
+        int d = 0;
+        if (getenv("SPU_FN_CAPTURE")) d |= 1;
+        if (getenv("SPU_JOB_LS_DUMP")) d |= 2;
+        __atomic_store_n(&s_env_diag, d, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_env_inited, 1, __ATOMIC_RELEASE);
+    }
+    if (__builtin_expect(s_env_diag | g_c690_stats, 0)) {
+        if (s_env_diag & 1) spu_fncap_capture(ctx, lsa);
+        if ((s_env_diag & 2) && lsa == 0x135B8) spu_jobcap_probe(ctx, lsa);
+        if (g_c690_stats) c690_stats_on_lookup(ctx, lsa);
+    }
     /* DXT job entry capture (PS3RECOMP_DXT_CAPTURE_ENTRY): the wild-0 job body
      * is dispatched at LS 0x4030 from the module streamed at EA 0x010A1700.
      * The hook records the exact LS+GPR entry state for the offline lift gate;
      * it is inert unless that variable is set. */
-    if (lsa == 0x4030u) {
+    if (__builtin_expect(lsa == 0x4030u, 0)) {
 #if defined(__GNUC__) || defined(__clang__)
         extern void dxt_capture_job_entry(const spu_context*) __attribute__((weak));
 #else
@@ -2334,22 +2345,58 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
 #endif
         if (dxt_capture_job_entry) dxt_capture_job_entry(ctx);
     }
-    /* PS3RECOMP_C690_STATS: job entry/end, opcode histogram and exclusive
-     * entry accounting, all at the one place indirect dispatch is resolved.
-     * Predicted-not-taken and out of line when off. */
-    if (__builtin_expect(g_c690_stats, 0)) c690_stats_on_lookup(ctx, lsa);
     const int mode = spu_dcache_mode();
-    if (!mode || !ctx) return spu_lifted_lookup_full(ctx, lsa);
-    if (__builtin_expect(mode == 1 &&
-                         !(ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
-                           ctx->resident_code[2].image_id | ctx->resident_code[3].image_id), 1)) {
+    if (__builtin_expect(!mode || !ctx, 0)) return spu_lifted_lookup_full(ctx, lsa);
+    if (__builtin_expect(mode == 1, 1)) {
         const int v = g_spu_ftz_variant;
-        spu_fn fn = NULL;
-        if (ctx->resident_task) fn = spu_flat_get(ctx->resident_task, v, lsa);
-        else if (ctx->resident_ovl) fn = spu_flat_get(ctx->resident_ovl, v, lsa);
-        else if (ctx->image_id > 0) fn = spu_flat_get(ctx->image_id, v, lsa);
-        if (__builtin_expect(fn != NULL, 1)) return (spu_lifted_fn)fn;
+        /* Fast path A: resident_code[0] covers lsa and is already verified (or
+         * unchecked legacy). This is the dominant case inside streamed WWS job
+         * modules (e.g. c690 at LS 0x4000) which previously skipped the flat
+         * table entirely because resident_code[0].image_id != 0. */
+        const int rc0_img = ctx->resident_code[0].image_id;
+        if (__builtin_expect(rc0_img > 0 &&
+                             lsa >= ctx->resident_code[0].lsa &&
+                             lsa - ctx->resident_code[0].lsa < ctx->resident_code[0].size, 1)) {
+            const int vs0 = ctx->resident_code[0].verify_state;
+            if (__builtin_expect((vs0 == SPU_OVERLAY_VERIFIED || vs0 == 0) &&
+                                 spu_overlay_source_enabled(ctx->resident_code[0].source_index), 1)) {
+                spu_fn fn = spu_flat_get(rc0_img, v, lsa);
+                if (__builtin_expect(fn != NULL, 1)) return (spu_lifted_fn)fn;
+            }
+            goto dcache_slow;
+        }
+        /* Fast path B: check remaining resident_code slots (1..3); if none
+         * owns lsa, resolve directly from resident_task / resident_ovl / image_id
+         * via the flat table. */
+        int in_rc = 0;
+        if (__builtin_expect((ctx->resident_code[1].image_id |
+                              ctx->resident_code[2].image_id |
+                              ctx->resident_code[3].image_id) != 0, 0)) {
+            for (unsigned slot = 1; slot < 4; ++slot) {
+                const int img = ctx->resident_code[slot].image_id;
+                if (img &&
+                    lsa >= ctx->resident_code[slot].lsa &&
+                    lsa - ctx->resident_code[slot].lsa < ctx->resident_code[slot].size) {
+                    const int vs = ctx->resident_code[slot].verify_state;
+                    if ((vs == SPU_OVERLAY_VERIFIED || vs == 0) &&
+                        spu_overlay_source_enabled(ctx->resident_code[slot].source_index)) {
+                        spu_fn fn = spu_flat_get(img, v, lsa);
+                        if (fn != NULL) return (spu_lifted_fn)fn;
+                    }
+                    in_rc = 1;
+                    break;
+                }
+            }
+        }
+        if (__builtin_expect(!in_rc, 1)) {
+            spu_fn fn = NULL;
+            if (ctx->resident_task) fn = spu_flat_get(ctx->resident_task, v, lsa);
+            else if (ctx->resident_ovl) fn = spu_flat_get(ctx->resident_ovl, v, lsa);
+            else if (ctx->image_id > 0) fn = spu_flat_get(ctx->image_id, v, lsa);
+            if (__builtin_expect(fn != NULL, 1)) return (spu_lifted_fn)fn;
+        }
     }
+dcache_slow:;
     spu_context* c = (spu_context*)ctx;
     uint32_t id = c->dcache_id;
     if (!id) {
@@ -2393,6 +2440,11 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
         e->variant = g_spu_ftz_variant;
     }
     return fn;
+}
+
+spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+{
+    return spu_lifted_lookup_fast(ctx, lsa);
 }
 
 /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
@@ -2475,7 +2527,6 @@ void spu_overlay_register_region(uint32_t content_ea, uint32_t span, int image_i
  * once per load, at the first dispatch into the span, instead of at every
  * transfer. Any later GET into the span resets the slot to pending (contiguous
  * continuation) or clears it (anything else), see spu_overlay_note_get. */
-enum { SPU_OVERLAY_PENDING = 1, SPU_OVERLAY_VERIFIED, SPU_OVERLAY_REJECTED };
 #define SPU_OVERLAY_CODE_SEGMENTS 8u
 int spu_overlay_register_verified_region(uint32_t content_ea, uint32_t load_lsa,
     uint32_t span, int image_id, const spu_overlay_code_segment* code, unsigned count)
@@ -4022,8 +4073,28 @@ void spu_indirect_branch(spu_context* ctx)
         pc == SPURS_TASKSET_PM_SYSCALL_LS || pc == 0xA00u ||
         ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID ||
         (ctx->policy_mode && (pc == SPURS_PM_EXIT_TO_KERNEL_LS || pc == SPURS_PM_SELECT_WORKLOAD_LS)) ||
-        (!ctx->policy_mode && pc == SPU_JOB_RETURN_LS))
+        (!ctx->policy_mode && pc == SPU_JOB_RETURN_LS)) {
+        /* Fast path for cellSpursModulePoll (SPURS_PM_SELECT_WORKLOAD_LS) when
+         * no diagnostics or IRQ restore are active: report "no contention" and
+         * return to link register without entering spu_indirect_branch_slow. */
+        if (__builtin_expect(!slow && !ctx->irq_saved && ctx->policy_mode &&
+                             pc == SPURS_PM_SELECT_WORKLOAD_LS, 0)) {
+            static int s_pm_trace = -1;
+            int tr = __atomic_load_n(&s_pm_trace, __ATOMIC_RELAXED);
+            if (__builtin_expect(tr < 0, 0)) {
+                tr = getenv("SPURS_PM_TRACE") ? 1 : 0;
+                __atomic_store_n(&s_pm_trace, tr, __ATOMIC_RELAXED);
+            }
+            if (__builtin_expect(!tr, 1)) {
+                extern SPU_THREAD_LOCAL volatile unsigned g_spurs_pm_polls;
+                ++g_spurs_pm_polls;
+                ctx->gpr[3] = spu_make_preferred_u32(0);
+                ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+                return;
+            }
+        }
         goto slow_path;
+    }
     {
         const int old_task = ctx->resident_task;
         int rt = 0;
@@ -4036,7 +4107,7 @@ void spu_indirect_branch(spu_context* ctx)
             if (ti) rt = ti;
         }
         ctx->resident_task = rt;                      /* the lookup reads it */
-        spu_fn fn = spu_lifted_lookup(ctx, pc);
+        spu_fn fn = spu_lifted_lookup_fast(ctx, pc);
         if (!fn) { ctx->resident_task = old_task; goto slow_path; }
         ctx->pc = pc;
         spu_check_stack_reset(ctx, fn);

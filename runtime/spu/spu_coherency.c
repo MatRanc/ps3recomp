@@ -93,9 +93,14 @@ static inline void spu_lockline_relax(void)
 }
 void spu_lockline_lock(void)
 {
-    if (!pthread_mutex_trylock(&g_lockline)) return;
+    if (__builtin_expect(!pthread_mutex_trylock(&g_lockline), 1)) return;
+    /* Brief polite spin before touching clock_gettime (most holds are <200 ns). */
+    for (unsigned backoff = 16; backoff <= 128u; backoff *= 2u) {
+        for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
+        if (!pthread_mutex_trylock(&g_lockline)) return;
+    }
     const uint64_t give_up = spu_lockline_now_ns() + 20000u;
-    for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
+    for (unsigned backoff = 256;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
         for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
         if (!pthread_mutex_trylock(&g_lockline)) return;
         if (spu_lockline_now_ns() >= give_up) break;
@@ -130,8 +135,19 @@ static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
  * first reservation of the run. */
 
 /* Every live virtual context may retain a reservation between scheduling
- * quanta; physical SPU count is not a bound on this set. All access is under
- * the lock-line lock. Nodes are removed before their context's lifetime ends. */
+ * quanta; physical SPU count is not a bound on this set. All writes are under
+ * the lock-line lock. The first SPU_COH_FAST_SLOTS contexts sit in a flat
+ * contiguous array (no heap pointer-chasing in spu_coh_notify_write and O(1)
+ * lookup via ctx->coh_listed = slot + 1); any excess spills to s_coh_ctxs. */
+#define SPU_COH_FAST_SLOTS 256
+typedef struct spu_coh_slot {
+    spu_context* ctx;
+    uint32_t held_line;
+    int has_held;
+} spu_coh_slot;
+static spu_coh_slot s_coh_slots[SPU_COH_FAST_SLOTS];
+static int s_coh_slot_hi = 0;
+
 typedef struct spu_coh_entry {
     spu_context* ctx;
     uint32_t held_line;
@@ -231,6 +247,46 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         coh_hold_inc(line);
         return;
     }
+
+    int listed = __atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED);
+    if (listed > 0 && listed <= SPU_COH_FAST_SLOTS && s_coh_slots[listed - 1].ctx == ctx) {
+        spu_coh_slot* s = &s_coh_slots[listed - 1];
+        if (!s->has_held || s->held_line != line) {
+            if (s->has_held) coh_hold_dec(s->held_line);
+            coh_hold_inc(line);
+            __atomic_store_n(&s->held_line, line, __ATOMIC_RELAXED);
+            __atomic_store_n(&s->has_held, 1, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+
+    int free_idx = -1;
+    for (int i = 0; i < s_coh_slot_hi; i++) {
+        if (s_coh_slots[i].ctx == ctx) {
+            spu_coh_slot* s = &s_coh_slots[i];
+            if (!s->has_held || s->held_line != line) {
+                if (s->has_held) coh_hold_dec(s->held_line);
+                coh_hold_inc(line);
+                __atomic_store_n(&s->held_line, line, __ATOMIC_RELAXED);
+                __atomic_store_n(&s->has_held, 1, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&ctx->coh_listed, i + 1, __ATOMIC_RELEASE);
+            return;
+        }
+        if (free_idx < 0 && !s_coh_slots[i].ctx) free_idx = i;
+    }
+    if (free_idx < 0 && s_coh_slot_hi < SPU_COH_FAST_SLOTS)
+        free_idx = s_coh_slot_hi++;
+    if (free_idx >= 0) {
+        spu_coh_slot* s = &s_coh_slots[free_idx];
+        s->ctx = ctx;
+        coh_hold_inc(line);
+        __atomic_store_n(&s->held_line, line, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->has_held, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->coh_listed, free_idx + 1, __ATOMIC_RELEASE);
+        return;
+    }
+
     spu_coh_entry* entry = NULL;
     for (spu_coh_entry* e = s_coh_ctxs; e; e = e->next)
         if (e->ctx == ctx) { entry = e; break; }
@@ -253,7 +309,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         entry->held_line = line;
         entry->has_held = 1;
     }
-    __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&ctx->coh_listed, SPU_COH_FAST_SLOTS + 1, __ATOMIC_RELAXED);
 }
 
 void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
@@ -299,33 +355,65 @@ static void spu_coh_wake_watches(uint32_t line)
 void spu_coh_unregister(spu_context* ctx)
 {
     if (!ctx) return;
-    /* Under the lock-line lock, which every walker of s_coh_ctxs holds: a
+    /* Under the lock-line lock, which every walker of s_coh_slots/s_coh_ctxs holds: a
      * notifier that loaded this pointer just before removal would
      * otherwise go on dereferencing it after the job returned and its stack
      * (or its whole async thread) was gone. GH3 at -O2 crashed that way in
      * spu_coh_notify_write, reading a freed thread stack. */
     spu_lockline_lock();
-    for (spu_coh_entry** link = &s_coh_ctxs; *link; link = &(*link)->next) {
-        if ((*link)->ctx != ctx) continue;
-        spu_coh_entry* entry = *link;
-        *link = entry->next;
-        if (entry->has_held) coh_hold_dec(entry->held_line);
-        free(entry);
-        break;
+    int listed = __atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED);
+    int removed = 0;
+    if (listed > 0 && listed <= SPU_COH_FAST_SLOTS && s_coh_slots[listed - 1].ctx == ctx) {
+        spu_coh_slot* s = &s_coh_slots[listed - 1];
+        if (s->has_held) coh_hold_dec(s->held_line);
+        __atomic_store_n(&s->has_held, 0, __ATOMIC_RELAXED);
+        s->ctx = NULL;
+        while (s_coh_slot_hi > 0 && !s_coh_slots[s_coh_slot_hi - 1].ctx) s_coh_slot_hi--;
+        removed = 1;
+    }
+    if (!removed) {
+        for (int i = 0; i < s_coh_slot_hi; i++) {
+            if (s_coh_slots[i].ctx != ctx) continue;
+            if (s_coh_slots[i].has_held) coh_hold_dec(s_coh_slots[i].held_line);
+            __atomic_store_n(&s_coh_slots[i].has_held, 0, __ATOMIC_RELAXED);
+            s_coh_slots[i].ctx = NULL;
+            while (s_coh_slot_hi > 0 && !s_coh_slots[s_coh_slot_hi - 1].ctx) s_coh_slot_hi--;
+            removed = 1;
+            break;
+        }
+    }
+    if (!removed) {
+        for (spu_coh_entry** link = &s_coh_ctxs; *link; link = &(*link)->next) {
+            if ((*link)->ctx != ctx) continue;
+            spu_coh_entry* entry = *link;
+            *link = entry->next;
+            if (entry->has_held) coh_hold_dec(entry->held_line);
+            free(entry);
+            break;
+        }
     }
     __atomic_store_n(&ctx->coh_listed, 0, __ATOMIC_RELAXED);
     spu_lockline_unlock();
 }
 
-/* Drop every registered context that lies in [lo, hi) -- a host thread's
- * stack, called as that thread exits. A stack-local context still registered
- * then has leaked past its unregister; the next walker would read an unmapped
- * stack (GH3 at the end of a Havok task: spu_coh_notify_write faulting).
- * ponytail: safety net that also names the leak; find the path that skips
- * spu_coh_unregister if it keeps firing. */
 void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 {
     spu_lockline_lock();
+    for (int i = 0; i < s_coh_slot_hi; i++) {
+        spu_context* ctx = s_coh_slots[i].ctx;
+        if (!ctx) continue;
+        uintptr_t c = (uintptr_t)ctx;
+        if (c >= lo && c < hi) {
+            static int _n = 0;
+            if (PS3_LOG_FIRST(_n, 16))
+                fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
+                        (void*)c, ctx->image_id);
+            if (s_coh_slots[i].has_held) coh_hold_dec(s_coh_slots[i].held_line);
+            __atomic_store_n(&s_coh_slots[i].has_held, 0, __ATOMIC_RELAXED);
+            s_coh_slots[i].ctx = NULL;
+        }
+    }
+    while (s_coh_slot_hi > 0 && !s_coh_slots[s_coh_slot_hi - 1].ctx) s_coh_slot_hi--;
     for (spu_coh_entry** link = &s_coh_ctxs; *link;) {
         spu_coh_entry* entry = *link;
         uintptr_t c = (uintptr_t)entry->ctx;
@@ -425,10 +513,24 @@ static inline int spu_coh_holds(const spu_context* c, uint32_t line)
 
 int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
 {
+    if (!ctx) return 0;
+    const int listed = __atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED);
+    if (!listed || !spu_coh_is_reserved(ea)) return 0;
     const uint32_t line = ea & ~127u;
-    if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||
-        !spu_coh_holds(ctx, line) || !spu_coh_is_reserved(ea))
-        return 0;
+    const int v = __atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE);
+    int ok = v && (__atomic_load_n(&ctx->resv_ea, __ATOMIC_RELAXED) & ~127u) == line;
+    if (!ok && !v && listed > 0 && listed <= SPU_COH_FAST_SLOTS) {
+        /* Reservation was consumed by our own PUTLLC (resv_valid == 0), so no
+         * peer notify can clear has_held while resv_valid == 0. Because any
+         * prior peer notify cleared has_held BEFORE release-storing
+         * resv_valid = 0, seeing has_held == 1 after acquire-loading v == 0
+         * guarantees our line refcount is still >= 1 and the bitmap bit stays set. */
+        const spu_coh_slot* s = &s_coh_slots[listed - 1];
+        if (__atomic_load_n(&s->has_held, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&s->held_line, __ATOMIC_RELAXED) == (ea >> SPU_COH_LINE_SHIFT))
+            ok = 1;
+    }
+    if (!ok) return 0;
     /* Retire any older reservation before retargeting it. The fence is what
      * the argument above rests on. */
     __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
@@ -444,17 +546,31 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
     uint32_t line_idx = ea >> SPU_COH_LINE_SHIFT;
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
-    spu_coh_wake_watches(line);
+    if (s_coh_watches) spu_coh_wake_watches(line);
+    for (int i = 0; i < s_coh_slot_hi; i++) {
+        spu_context* c = s_coh_slots[i].ctx;
+        if (!c || (const void*)c == self) continue;
+        if (spu_coh_holds(c, line)) {
+            SPU_EVENT_SET(c, SPU_EVENT_LR);
+            if (s_coh_slots[i].has_held && s_coh_slots[i].held_line == line_idx) {
+                __atomic_store_n(&s_coh_slots[i].has_held, 0, __ATOMIC_RELAXED);
+                coh_hold_dec(line_idx);
+            }
+            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);
+            g_spu_lr_raise++;
+            spu_ch_wake(c);
+        }
+    }
     for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next) {
         spu_context* c = entry->ctx;
         if (!c || (const void*)c == self) continue;
         if (spu_coh_holds(c, line)) {
             SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
             if (entry->has_held && entry->held_line == line_idx) {
                 coh_hold_dec(line_idx);
                 entry->has_held = 0;
             }
+            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);
             g_spu_lr_raise++;
             spu_ch_wake(c);
         }
@@ -467,20 +583,17 @@ void spu_coh_notify_write(uint32_t ea)
     uint32_t line_idx = ea >> SPU_COH_LINE_SHIFT;
     ppu_resv_break_line(ea);
     spu_coh_writer_fence();
-    spu_coh_wake_watches(line);
-    for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next) {
-        spu_context* c = entry->ctx;
+    if (s_coh_watches) spu_coh_wake_watches(line);
+    for (int i = 0; i < s_coh_slot_hi; i++) {
+        spu_context* c = s_coh_slots[i].ctx;
         if (!c) continue;
         if (spu_coh_holds(c, line)) {
             SPU_EVENT_SET(c, SPU_EVENT_LR);
-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);   /* reservation lost, PUTLLC must fail */
-            if (entry->has_held && entry->held_line == line_idx) {
+            if (s_coh_slots[i].has_held && s_coh_slots[i].held_line == line_idx) {
+                __atomic_store_n(&s_coh_slots[i].has_held, 0, __ATOMIC_RELAXED);
                 coh_hold_dec(line_idx);
-                entry->has_held = 0;
             }
-            /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
-             * always fails for "no reservation" is useless without knowing who
-             * took it away -- a peer SPU, or the PPU committing to the line. */
+            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);   /* reservation lost, PUTLLC must fail */
             { static int s_w = -1;
               if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
               if (s_w) { static unsigned long long n;
@@ -488,9 +601,20 @@ void spu_coh_notify_write(uint32_t ea)
                       fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
                               n, line, c->image_id, (void*)c); } }
             g_spu_lr_raise++;
-            /* The event_status store has to be visible before the wake. The
-             * waiter re-polls its predicate on a timeout as well, so a
-             * straggling store costs latency and not the wakeup itself. */
+            spu_ch_wake(c);
+        }
+    }
+    for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next) {
+        spu_context* c = entry->ctx;
+        if (!c) continue;
+        if (spu_coh_holds(c, line)) {
+            SPU_EVENT_SET(c, SPU_EVENT_LR);
+            if (entry->has_held && entry->held_line == line_idx) {
+                coh_hold_dec(line_idx);
+                entry->has_held = 0;
+            }
+            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);
+            g_spu_lr_raise++;
             spu_ch_wake(c);
         }
     }
