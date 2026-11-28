@@ -318,6 +318,7 @@ typedef struct vk_state {
      * recorded and submitted when the frame ends; only the
      * vkQueuePresentKHR call is delayed, by at most one frame interval. */
     unsigned long long pace_last_arrival_us, pace_interval_us, pace_due_us;
+    unsigned           pace_fast_streak;
 
     /* Optional window (PS3RECOMP_VK_WINDOW=1). Rendering stays offscreen
      * either way -- readback and the tests are unchanged -- and a present
@@ -471,9 +472,12 @@ static int vk_pipe_cache_on(void)
     return on;
 }
 
+static int s_pipe_cache_dirty = 0;
+
 static void vk_pipe_cache_save(void)
 {
     if (!s_pipe_cache || !s_pipe_cache_path[0] || !pvkGetPipelineCacheData) return;
+    if (!s_pipe_cache_dirty) return;
     size_t sz = 0;
     if (pvkGetPipelineCacheData(s_vk.device, s_pipe_cache, &sz, NULL) != VK_SUCCESS || !sz) return;
     void* data = malloc(sz);
@@ -487,17 +491,26 @@ static void vk_pipe_cache_save(void)
     if (f) {
         const size_t w = fwrite(data, 1, sz, f);
         fclose(f);
-        if (w == sz) rename(tmp, s_pipe_cache_path);
+        if (w == sz) { rename(tmp, s_pipe_cache_path); s_pipe_cache_dirty = 0; }
         else remove(tmp);
     }
     free(data);
 }
 
-/* Called after a pipeline was compiled; writing the cache takes a few ms, so
- * rate-limit it. This also covers a run that is killed instead of shut down. */
+/* Mark the pipeline cache dirty after a compilation; saving synchronously on
+ * the RSX walker thread serializes and writes an 8+ MB driver blob, causing
+ * 400-3500 ms freezes whenever a new pipeline appears mid-play. Save cleanly
+ * at shutdown instead (opt-in mid-run tick via PS3RECOMP_VK_PIPELINE_CACHE_TICK=1). */
 static void vk_pipe_cache_tick(void)
 {
     if (!s_pipe_cache) return;
+    s_pipe_cache_dirty = 1;
+    static int tick_save = -1;
+    if (tick_save < 0) {
+        const char* e = getenv("PS3RECOMP_VK_PIPELINE_CACHE_TICK");
+        tick_save = e && *e && strcmp(e, "0") != 0;
+    }
+    if (!tick_save) return;
     const unsigned long long now = ps3_trace_now();
     if (!s_pipe_cache_saved || now - s_pipe_cache_saved > 2000000000ull) {
         s_pipe_cache_saved = now;
@@ -2562,7 +2575,7 @@ static int vk_pace_on(void)
  * already queued behind it. A frame that arrives late is due at once. */
 static unsigned long long vk_pace_frame_due(void)
 {
-    if (!vk_pace_on()) { s_vk.pace_due_us = 0; return 0; }
+    if (!vk_pace_on()) { s_vk.pace_due_us = 0; s_vk.pace_fast_streak = 0; return 0; }
     const unsigned long long now = vk_now_us();
     if (!s_vk.pace_last_arrival_us || now < s_vk.pace_last_arrival_us ||
         now - s_vk.pace_last_arrival_us > 250000ull) {
@@ -2570,14 +2583,23 @@ static unsigned long long vk_pace_frame_due(void)
          * a fresh schedule rather than carrying a stale due time. */
         s_vk.pace_interval_us = 16666;
         s_vk.pace_due_us = now;
+        s_vk.pace_fast_streak = 0;
     } else {
         const unsigned long long d = now - s_vk.pace_last_arrival_us;
         if (d > 2000 && d < 250000) {
             long long iv = (long long)s_vk.pace_interval_us;
-            /* Down faster than up: a cadence that gets faster converges in
-             * a handful of frames; a slow patch does not inflate the target. */
-            const long long alpha = ((long long)d < iv) ? 4 : 16;
-            iv += ((long long)d - iv) / alpha;
+            /* Symmetric EWMA on normal cadence (clamping >2x outlier hitches)
+             * so periodic alternating arrivals (e.g., 30 fps Bink SPU decode
+             * on every other 60 Hz tick: 21.4/11.9 ms) converge to the true
+             * mean (16.67 ms) instead of being biased downward into a bimodal
+             * split. Only fast-track downward after 4 consecutive genuinely
+             * faster frames (real scene speedup, never alternating jitter). */
+            long long d_eff = (long long)d;
+            if (d_eff > iv * 2) d_eff = iv * 2;
+            if (d_eff * 4 < iv * 3) s_vk.pace_fast_streak++;
+            else s_vk.pace_fast_streak = 0;
+            const long long alpha = (s_vk.pace_fast_streak >= 4) ? 3 : 16;
+            iv += (d_eff - iv) / alpha;
             if (iv < 2000) iv = 2000;
             if (iv > 100000) iv = 100000;
             s_vk.pace_interval_us = (unsigned long long)iv;
@@ -2590,7 +2612,10 @@ static unsigned long long vk_pace_frame_due(void)
     const unsigned long long horizon = now + s_vk.pace_interval_us;
     if (due > horizon) due = horizon;      /* at most one interval of wait */
     if (s_vk.present_q_count >= 2) due = now;   /* behind: do not compound */
-    s_vk.pace_due_us = due + s_vk.pace_interval_us;
+    /* Gentle phase bleed keeps buffered display latency near the minimum
+     * needed to absorb arrival jitter rather than drifting up to 1.0*iv. */
+    const unsigned long long slack = due - now;
+    s_vk.pace_due_us = due + s_vk.pace_interval_us - (slack >> 4);
     return due;
 }
 
