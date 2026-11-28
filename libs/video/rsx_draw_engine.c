@@ -90,13 +90,13 @@ extern u32 cellGcm_flip_frame_count(void) __attribute__((weak));
 
 /* ------------------------------------------------------------------------- */
 
-#define ENG_MAX_SURFACES   64
-#define ENG_MAX_ZDEPTHS    64
+#define ENG_MAX_SURFACES   256
+#define ENG_MAX_ZDEPTHS    128
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE_MAX
 #define ENG_MAX_VTEXTURES  64
 #define ENG_MAX_PIPELINES  8192
 #define ENG_PIPELINE_INDEX 16384u        /* open-addressed key index, 2x the table */
-#define ENG_VP_MEMO        8
+#define ENG_VP_MEMO        32
 #define ENG_MAX_BATCHES    256
 #define ENG_VERT_STRIDE    (RSX_DSP_NUM_VERTEX_ATTR * 16u)
 #define ENG_INVALID        0xFFFFFFFFu
@@ -117,7 +117,9 @@ extern u32 cellGcm_flip_frame_count(void) __attribute__((weak));
 #define M_BLEND_ENABLE        0x0310
 #define M_BLEND_SFACTOR       0x0314
 #define M_BLEND_DFACTOR       0x0318
+#define M_BLEND_COLOR         0x031C
 #define M_BLEND_EQUATION      0x0320
+#define M_BLEND_COLOR2        0x037C
 #define M_COLOR_MASK          0x0324
 #define M_STENCIL_TEST_ENABLE 0x0328
 #define M_STENCIL_MASK        0x032C
@@ -255,6 +257,7 @@ typedef struct {
     const u8* uc;
     u32 bytes;
     u64 seed, hash;
+    u64 vp_wgen;
     u8 copy[RSX_DSP_VP_INSTR * 16u];
 } eng_vp_memo;
 
@@ -703,13 +706,68 @@ static void eng_tbloom_set(u32 location, u32 offset)
     const u32 b = eng_tbloom_bit(location, offset);
     s_tbloom[b >> 6] |= 1ull << (b & 63);
 }
+/* Open-addressed O(1) lookup tables for g.surfaces[] and g.zdepths[] keyed by
+ * (location, offset), rebuilt alongside s_tbloom on target create/evict. */
+#define ENG_SURF_HASH 1024u
+#define ENG_ZDEP_HASH 512u
+static u16 s_surf_idx[ENG_SURF_HASH]; /* 0 = empty, slot + 1 otherwise */
+static u16 s_zdep_idx[ENG_ZDEP_HASH];
+
+static inline u32 eng_target_hash(u32 location, u32 offset)
+{
+    u32 h = (offset >> 4) ^ (location << 28);
+    h ^= h >> 16;
+    h *= 0x9E3779B1u;
+    return h ^ (h >> 15);
+}
+
+static inline u32 eng_surf_find_exact(u32 location, u32 offset)
+{
+    u32 p = eng_target_hash(location, offset) & (ENG_SURF_HASH - 1u);
+    for (u32 step = 0; step < ENG_SURF_HASH; step++) {
+        const u16 v = s_surf_idx[p];
+        if (!v) return ENG_INVALID;
+        const u32 idx = (u32)v - 1u;
+        const eng_surface* s = &g.surfaces[idx];
+        if (s->handle && s->location == location && s->offset == offset) return idx;
+        p = (p + 1u) & (ENG_SURF_HASH - 1u);
+    }
+    return ENG_INVALID;
+}
+
+static inline u32 eng_zdep_find_exact(u32 location, u32 offset)
+{
+    u32 p = eng_target_hash(location, offset) & (ENG_ZDEP_HASH - 1u);
+    for (u32 step = 0; step < ENG_ZDEP_HASH; step++) {
+        const u16 v = s_zdep_idx[p];
+        if (!v) return ENG_INVALID;
+        const u32 idx = (u32)v - 1u;
+        const eng_zdepth* z = &g.zdepths[idx];
+        if (z->handle && z->location == location && z->offset == offset) return idx;
+        p = (p + 1u) & (ENG_ZDEP_HASH - 1u);
+    }
+    return ENG_INVALID;
+}
+
 static void eng_tbloom_rebuild(void)
 {
     memset(s_tbloom, 0, sizeof s_tbloom);
-    for (u32 i = 0; i < g.n_surfaces; i++)
-        if (g.surfaces[i].handle) eng_tbloom_set(g.surfaces[i].location, g.surfaces[i].offset);
-    for (u32 i = 0; i < g.n_zdepths; i++)
-        if (g.zdepths[i].handle) eng_tbloom_set(g.zdepths[i].location, g.zdepths[i].offset);
+    memset(s_surf_idx, 0, sizeof s_surf_idx);
+    memset(s_zdep_idx, 0, sizeof s_zdep_idx);
+    for (u32 i = 0; i < g.n_surfaces; i++) {
+        if (!g.surfaces[i].handle) continue;
+        eng_tbloom_set(g.surfaces[i].location, g.surfaces[i].offset);
+        u32 p = eng_target_hash(g.surfaces[i].location, g.surfaces[i].offset) & (ENG_SURF_HASH - 1u);
+        while (s_surf_idx[p]) p = (p + 1u) & (ENG_SURF_HASH - 1u);
+        s_surf_idx[p] = (u16)(i + 1u);
+    }
+    for (u32 i = 0; i < g.n_zdepths; i++) {
+        if (!g.zdepths[i].handle) continue;
+        eng_tbloom_set(g.zdepths[i].location, g.zdepths[i].offset);
+        u32 p = eng_target_hash(g.zdepths[i].location, g.zdepths[i].offset) & (ENG_ZDEP_HASH - 1u);
+        while (s_zdep_idx[p]) p = (p + 1u) & (ENG_ZDEP_HASH - 1u);
+        s_zdep_idx[p] = (u16)(i + 1u);
+    }
 }
 
 /* PS3RECOMP_CROWD_FIX: a BEGIN_END group whose sub-draws change the vertex
@@ -1605,6 +1663,7 @@ int rsx_draw_engine_state_restore(const rsx_wcap_state* in)
      * generation so eng_tex re-decodes instead of serving the value of the
      * previous frame's last write. (A replay restores at every frame start.) */
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) g.rsx.tex_wgen[u]++;
+    g.rsx.vp_wgen++;
     return 0;
 }
 
@@ -1797,21 +1856,35 @@ static u64 eng_fnv1a_words(const void* data, u32 bytes, u64 hash)
     return hash;
 }
 
+static inline int eng_vp_ptr_is_rsx(const u8* uc)
+{
+    const u8* base = (const u8*)g.rsx.vp;
+    return g.rsx.vp_wgen != 0 && uc >= base && uc < base + sizeof g.rsx.vp;
+}
+
 /* eng_fnv1a(uc, bytes, seed) for a vertex program, reused while the bytes
- * are unchanged. A byte compare is far cheaper than the byte-serial hash. */
+ * are unchanged. A write-generation check avoids memcmp while rsx.vp is
+ * untouched; external buffers still fall back to memcmp. */
 static u64 eng_vp_hash(const u8* uc, u32 bytes, u64 seed)
 {
     if (bytes > sizeof g.vp_memo[0].copy) return eng_fnv1a(uc, bytes, seed);
+    const int is_rsx = eng_vp_ptr_is_rsx(uc);
+    const u64 wgen = is_rsx ? g.rsx.vp_wgen : 0;
     for (u32 i = 0; i < ENG_VP_MEMO; i++) {
         eng_vp_memo* m = &g.vp_memo[i];
-        if (m->uc == uc && m->bytes == bytes && m->seed == seed &&
-            !memcmp(m->copy, uc, bytes))
-            return m->hash;
+        if (m->uc == uc && m->bytes == bytes && m->seed == seed) {
+            if (is_rsx && m->vp_wgen == wgen) return m->hash;
+            if (!memcmp(m->copy, uc, bytes)) {
+                m->vp_wgen = wgen;
+                return m->hash;
+            }
+        }
     }
     eng_vp_memo* m = &g.vp_memo[g.vp_memo_next++ % ENG_VP_MEMO];
     m->uc = uc;
     m->bytes = bytes;
     m->seed = seed;
+    m->vp_wgen = wgen;
     memcpy(m->copy, uc, bytes);
     m->hash = eng_fnv1a(uc, bytes, seed);
     return m->hash;
@@ -1825,9 +1898,9 @@ static u64 eng_vp_hash(const u8* uc, u32 bytes, u64 seed)
  * those bytes compare equal the size, the hash and the analysis are the same;
  * a memcmp is far cheaper than the walks and the byte-serial hash it replaces.
  * Per thread, so a record worker never sees another thread's entry. */
-#define ENG_FP_MEMO        8
+#define ENG_FP_MEMO        16
 #define ENG_FP_MEMO_BYTES  4096u
-#define ENG_VPA_MEMO       4
+#define ENG_VPA_MEMO       8
 typedef struct {
     const u8* uc;
     u32 size;
@@ -1837,6 +1910,7 @@ typedef struct {
 typedef struct {
     const u8* uc;
     u32 bytes;
+    u64 vp_wgen;
     int result;
     rsx_vp_input_analysis analysis;
     u8 copy[RSX_DSP_VP_INSTR * 16u];
@@ -1846,6 +1920,7 @@ static __thread u32 t_fp_memo_next;
 static __thread const eng_fp_memo* t_fp_last;   /* entry eng_guest_programs last used */
 static __thread eng_vpa_memo t_vpa_memo[ENG_VPA_MEMO];
 static __thread u32 t_vpa_memo_next;
+static __thread struct { u64 vp_wgen; u32 start; u32 instrs; } t_vpsize_memo;
 
 static int eng_prog_memo_on(void)
 {
@@ -1892,17 +1967,27 @@ static int eng_vp_analyze_inputs(const u8* uc, u32 bytes, rsx_vp_input_analysis*
 {
     if (!eng_prog_memo_on() || bytes > sizeof t_vpa_memo[0].copy)
         return rsx_vp_analyze_inputs(uc, bytes, a);
+    const int is_rsx = eng_vp_ptr_is_rsx(uc);
+    const u64 wgen = is_rsx ? g.rsx.vp_wgen : 0;
     for (u32 i = 0; i < ENG_VPA_MEMO; i++) {
-        const eng_vpa_memo* m = &t_vpa_memo[i];
-        if (m->uc == uc && m->bytes == bytes && !memcmp(m->copy, uc, bytes)) {
-            *a = m->analysis;
-            return m->result;
+        eng_vpa_memo* m = &t_vpa_memo[i];
+        if (m->uc == uc && m->bytes == bytes) {
+            if (is_rsx && m->vp_wgen == wgen) {
+                *a = m->analysis;
+                return m->result;
+            }
+            if (!memcmp(m->copy, uc, bytes)) {
+                m->vp_wgen = wgen;
+                *a = m->analysis;
+                return m->result;
+            }
         }
     }
     const int r = rsx_vp_analyze_inputs(uc, bytes, a);
     eng_vpa_memo* m = &t_vpa_memo[t_vpa_memo_next++ % ENG_VPA_MEMO];
     m->uc = uc;
     m->bytes = bytes;
+    m->vp_wgen = wgen;
     m->result = r;
     m->analysis = *a;
     memcpy(m->copy, uc, bytes);
@@ -3060,10 +3145,10 @@ static int eng_shadow_const(void)
 
 static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
 {
-    eng_mt_sync();
     eng_zdepth* z = &g.zdepths[slot];
     if (!z->handle || !(z->had_write || (eng_depth_gpu() && z->guest_dirty))) return 0;
     if (!z->had_write && z->const_ok && eng_depth_gpu() && eng_shadow_const() && g.be->depth_constant) {
+        eng_mt_sync();
         const u32 c = g.be->depth_constant(g.be->user, z->const_val);
         if (c) return c;
     }
@@ -3079,6 +3164,7 @@ static u32 eng_zdepth_snapshot(u32 slot, u32 tex_w, u32 tex_h)
     if (z->snapshot_valid && z->snapshot && z->snap_w == w && z->snap_h == h)
         return z->snapshot;
     if (!g.be->depth_snapshot) return 0;
+    eng_mt_sync();
     const u32 tex = g.be->depth_snapshot(g.be->user, z->handle, w, h);
     if (!tex) return 0;
     /* The stale copy goes. A depth clear invalidates the snapshot and the
@@ -3527,11 +3613,7 @@ static int eng_cube_log_on(void)
 static u32 eng_surface_at_exact(u32 location, u32 offset)
 {
     if (eng_tbloom_on() && !eng_tbloom_maybe(location, offset)) return ENG_INVALID;
-    for (u32 i = 0; i < g.n_surfaces; i++) {
-        const eng_surface* s = &g.surfaces[i];
-        if (s->handle && s->location == location && s->offset == offset) return i;
-    }
-    return ENG_INVALID;
+    return eng_surf_find_exact(location, offset);
 }
 
 /* The six faces of `t` when at least its base address is a colour target.
@@ -5102,8 +5184,16 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
     const u32 start = rsx_dsp_vp_start(&g.rsx);
     if (start < RSX_DSP_VP_INSTR) {
         vp_uc = (const u8*)(g.rsx.vp + start * 4);
-        vp_instrs = rsx_vp_program_size_instrs(
-            vp_uc, (RSX_DSP_VP_INSTR - start) * 16u);
+        if (g.rsx.vp_wgen && t_vpsize_memo.vp_wgen == g.rsx.vp_wgen &&
+            t_vpsize_memo.start == start) {
+            vp_instrs = t_vpsize_memo.instrs;
+        } else {
+            vp_instrs = rsx_vp_program_size_instrs(
+                vp_uc, (RSX_DSP_VP_INSTR - start) * 16u);
+            t_vpsize_memo.vp_wgen = g.rsx.vp_wgen;
+            t_vpsize_memo.start = start;
+            t_vpsize_memo.instrs = vp_instrs;
+        }
     }
 
     /* A zero SET_SHADER_PROGRAM is "none", not "the program at offset 0": the
@@ -5129,12 +5219,11 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
 
 /* The layout the active vertex program actually reads. An uncertain analysis
  * falls back to all sixteen registers (rsx_live_draw.c:3625-3643). */
-static void eng_vertex_layout(rsx_vertex_layout_plan* layout)
+static void eng_vertex_layout_for(const u8* uc, u32 instrs, int fixed,
+                                  rsx_vertex_layout_plan* layout)
 {
     u32 mask = 0xFFFFu;
-    const u8* uc = NULL;
-    u32 instrs = 0;
-    if (eng_guest_programs(&uc, &instrs, NULL, NULL)) {
+    if (!fixed && uc && instrs) {
         rsx_vp_input_analysis analysis = { 0xFFFFu, 0 };
         if (eng_vp_analyze_inputs(uc, instrs * 16u, &analysis) == (int)instrs &&
             analysis.exact && analysis.input_mask)
@@ -5322,27 +5411,33 @@ static inline u64 eng_mix64(u64 h, u64 w)
 
 static u64 eng_pipe_hash_texture_state(u64 h)
 {
+    /* Hash ONLY the texture state fields eng_pipeline_get reads (format/dim/
+     * cube/mips, wrap, control0, remap, filter, square/vol flags, and rect+
+     * depth when RSX_TEX_FMT_UNNORM is set). Omitting texture VRAM offset,
+     * pitch, border colour, and normalized 2D dimensions avoids a memo miss
+     * whenever the same shader binds a different texture asset. */
     for (u32 u = 0; u < RSX_DSP_NUM_TEXTURES; u++) {
         const u32 base = 0x1A00u + u * 0x20u;
-        if (!(rsx_dsp_reg(&g.rsx, base + 0x0Cu) >> 31)) continue;
-        const u32 sz = rsx_dsp_reg(&g.rsx, 0x1840u + u * 4u);
-        h = eng_mix64(h, ((u64)u << 32) | sz);
-        for (u32 k = 0; k < 8; k += 2) {
-            const u64 w = ((u64)rsx_dsp_reg(&g.rsx, base + k * 4u) << 32) |
-                          rsx_dsp_reg(&g.rsx, base + (k + 1u) * 4u);
-            h = eng_mix64(h, w);
-        }
+        const u32 ctrl0 = rsx_dsp_reg(&g.rsx, base + 0x0Cu);
+        if (!(ctrl0 >> 31)) continue;
+        const u32 fmt = rsx_dsp_reg(&g.rsx, base + 0x04u);
+        const u32 wrap = rsx_dsp_reg(&g.rsx, base + 0x08u);
+        const u32 remap = rsx_dsp_reg(&g.rsx, base + 0x10u);
+        const u32 filter = rsx_dsp_reg(&g.rsx, base + 0x14u);
+        const u32 rect = rsx_dsp_reg(&g.rsx, base + 0x18u);
+        const u32 w = rect >> 16, ht = rect & 0xFFFFu;
+        const u32 depth = rsx_dsp_reg(&g.rsx, 0x1840u + u * 4u) >> 20;
+        u64 dim_key;
+        if (((fmt >> 8) & RSX_TEX_FMT_UNNORM) != 0)
+            dim_key = ((u64)rect << 16) | depth;
+        else
+            dim_key = ((u64)(w != 0 && w == ht) << 1) | (u64)(w != 0 && ht != 0 && depth > 1u);
+        h = eng_mix64(h, ((u64)u << 56) | ((u64)(fmt & ~3u) << 32) | wrap);
+        h = eng_mix64(h, ((u64)ctrl0 << 32) | remap);
+        h = eng_mix64(h, ((u64)filter << 32) ^ dim_key);
     }
-    for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
-        const u32 base = 0x0900u + u * 0x20u;
-        if (!(rsx_dsp_reg(&g.rsx, base + 0x0Cu) >> 31)) continue;
-        h = eng_mix64(h, 0x100u + u);
-        for (u32 k = 0; k < 8; k += 2) {
-            const u64 w = ((u64)rsx_dsp_reg(&g.rsx, base + k * 4u) << 32) |
-                          rsx_dsp_reg(&g.rsx, base + (k + 1u) * 4u);
-            h = eng_mix64(h, w);
-        }
-    }
+    const u32 vmask = eng_vtex_mask();
+    if (vmask) h = eng_mix64(h, 0x100u | vmask);
     return h;
 }
 
@@ -5457,7 +5552,9 @@ static void eng_pipe_memo_save(u64 fingerprint, u32 handle, int fixed,
                (size_t)m->const_count * 16u);
 }
 
-static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
+static u32 eng_pipeline_get(const u8* vp_uc, u32 vp_instrs,
+                            const u8* fp_uc, u32 fp_size, int fixed,
+                            const rsx_vertex_layout_plan* layout,
                             const rsx_be_render_state* rs,
                             rsx_be_format rt_fmt, u32 rt_count, int* out_fixed,
                             u32* out_tex_used, u64* out_fp_hash)
@@ -5467,11 +5564,6 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     *out_fp_hash = 0;
     const unsigned long long wp2_lookup = wp2_t0();
     s_wp2_pipe_gets++;
-    const u8* vp_uc = NULL;
-    const u8* fp_uc = NULL;
-    u32 vp_instrs = 0, fp_size = 0;
-    /* No resident program pair means the built-in one; see kEngFixedVS. */
-    const int fixed = !eng_guest_programs(&vp_uc, &vp_instrs, &fp_uc, &fp_size);
 
     /* Cut 3: an unchanged program pair and state replays the stored answer
      * (including the buffered fragment constants the caller needs) without
@@ -6777,11 +6869,8 @@ static int eng_target_at(u32 location, u32 offset)
         return 0;
     }
     s_tex_c_scan++;
-    for (u32 i = 0; i < g.n_surfaces; i++)
-        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) return 1;
-    for (u32 i = 0; i < g.n_zdepths; i++)
-        if (g.zdepths[i].location == location && g.zdepths[i].offset == offset) return 1;
-    return 0;
+    return eng_surf_find_exact(location, offset) != ENG_INVALID ||
+           eng_zdep_find_exact(location, offset) != ENG_INVALID;
 }
 
 /* The shader/draw the current texture binding belongs to, for the dummy
@@ -6984,31 +7073,28 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                 continue;
             }
         }
-        for (u32 i = 0; target_maybe && i < g.n_surfaces && !compressed; i++) {
-            if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
-                g.surfaces[i].offset != t.offset)
-                continue;
-            surface_at = (int)i;
-            g.surfaces[i].last_use = g.frames;
-            /* A current attachment requires an ordered immutable copy; it
-             * cannot be sampled directly while the host pass writes it. */
-            for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == i) own = 1;
-            if (own) break;
-            sampled = (int)i;
-            break;
+        if (target_maybe && !compressed) {
+            const u32 si = eng_surf_find_exact(t.location, t.offset);
+            if (si != ENG_INVALID) {
+                surface_at = (int)si;
+                g.surfaces[si].last_use = g.frames;
+                /* A current attachment requires an ordered immutable copy; it
+                 * cannot be sampled directly while the host pass writes it. */
+                for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == si) own = 1;
+                if (!own) sampled = (int)si;
+            }
         }
         /* The depth at this address, when it was written after any colour
          * there: a depth-only pass names its zeta as a colour target too. */
         int zsrc = -1;
-        for (u32 i = 0; target_maybe && i < g.n_zdepths && !compressed; i++) {
-            const eng_zdepth* z = &g.zdepths[i];
-            if (z->location != t.location || z->offset != t.offset || !z->depth_serial)
-                continue;
-            if (surface_at < 0 || z->depth_serial > g.surfaces[surface_at].color_serial) {
-                zsrc = (int)i;
-                g.zdepths[i].last_use = g.frames;
+        if (target_maybe && !compressed) {
+            const u32 zi = eng_zdep_find_exact(t.location, t.offset);
+            if (zi != ENG_INVALID && g.zdepths[zi].depth_serial) {
+                if (surface_at < 0 || g.zdepths[zi].depth_serial > g.surfaces[surface_at].color_serial) {
+                    zsrc = (int)zi;
+                    g.zdepths[zi].last_use = g.frames;
+                }
             }
-            break;
         }
         if (zsrc >= 0) {
             /* DEPTH24_D8 keeps the backend's own snapshot when it has one;
@@ -7133,17 +7219,15 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
             continue;
         }
         if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
-            for (u32 i = 0; i < g.n_zdepths; i++)
-                if (g.zdepths[i].location == t.location &&
-                    g.zdepths[i].offset == t.offset && current_zslot != i) {
-                    g.zdepths[i].last_use = g.frames;
-                    const u32 snap = eng_zdepth_snapshot(i, t.width, t.height);
-                    if (snap) {
-                        if (t.cubemap) eng_tex_miss_note_reason(u, &t, RSX_TEX_MISS_SURFACE);
-                        textures[u] = snap;
-                    }
-                    break;
+            const u32 zi = eng_zdep_find_exact(t.location, t.offset);
+            if (zi != ENG_INVALID && current_zslot != zi) {
+                g.zdepths[zi].last_use = g.frames;
+                const u32 snap = eng_zdepth_snapshot(zi, t.width, t.height);
+                if (snap) {
+                    if (t.cubemap) eng_tex_miss_note_reason(u, &t, RSX_TEX_MISS_SURFACE);
+                    textures[u] = snap;
                 }
+            }
             if (textures[u]) continue;
         }
         textures[u] = s_tex_async_draw
@@ -7838,8 +7922,8 @@ typedef struct {
     float W, H;
     u32 sc[4];
     u32 stencil;
-    u32 has_bounds, has_bias, bias_bits;
-    float bounds[2], bias[2];
+    u32 has_bounds, has_bias, has_blend, bias_bits;
+    float bounds[2], bias[2], blend[4];
 
     /* Payload, as 16-byte-aligned offsets from the packet start (0 = absent).
      * The same offsets are valid after the packet is copied into the ring. */
@@ -8764,6 +8848,8 @@ static void eng_pkt_commit_live(eng_draw_pkt* p)
     g.be->set_stencil_ref(g.be->user, p->stencil);
     if (g.be->set_depth_bounds && p->has_bounds)
         g.be->set_depth_bounds(g.be->user, p->bounds[0], p->bounds[1]);
+    if (g.be->set_blend_color && p->has_blend)
+        g.be->set_blend_color(g.be->user, p->blend);
     if (g.be->set_depth_bias && p->has_bias)
         g.be->set_depth_bias(g.be->user, p->bias[0], p->bias[1], p->bias_bits);
 
@@ -8832,6 +8918,8 @@ static void eng_mt_commit_packet(const eng_draw_pkt* p, const eng_prep* r, void*
     g.be->set_stencil_ref(u, p->stencil);
     if (g.be->set_depth_bounds && p->has_bounds)
         g.be->set_depth_bounds(u, p->bounds[0], p->bounds[1]);
+    if (g.be->set_blend_color && p->has_blend)
+        g.be->set_blend_color(u, p->blend);
     if (g.be->set_depth_bias && p->has_bias)
         g.be->set_depth_bias(u, p->bias[0], p->bias[1], p->bias_bits);
 
@@ -8986,9 +9074,15 @@ static void sink_end_work(void* user, const rsx_dispatch* r)
         p->magic = ENG_MT_PKT_MAGIC;
     }
 
+    const u8* draw_vp_uc = NULL;
+    const u8* draw_fp_uc = NULL;
+    u32 draw_vp_instrs = 0, draw_fp_size = 0;
+    int draw_fixed = 1;
     rsx_vertex_layout_plan layout;
     { const unsigned long long w2 = wp2_t0();
-      eng_vertex_layout(&layout);
+      draw_fixed = !eng_guest_programs(&draw_vp_uc, &draw_vp_instrs,
+                                       &draw_fp_uc, &draw_fp_size);
+      eng_vertex_layout_for(draw_vp_uc, draw_vp_instrs, draw_fixed, &layout);
       wp2_add(WPROF2_LAYOUT, w2); }
     if (wp) wp_t0 = rsx_wprof_now();
     dc_fetch(&layout, rebuild, workerable);
@@ -9035,7 +9129,9 @@ static void sink_end_work(void* user, const rsx_dispatch* r)
     u32 tex_used = 0;
     u64 fp_hash = 0;
     if (wp) wp_t0 = rsx_wprof_now();
-    const u32 pipeline = eng_pipeline_get(&layout, &rs,
+    const u32 pipeline = eng_pipeline_get(draw_vp_uc, draw_vp_instrs,
+                                          draw_fp_uc, draw_fp_size, draw_fixed,
+                                          &layout, &rs,
                                           eng_surface_format(sf.color_format),
                                           n_targets, &pipeline_is_fixed, &tex_used,
                                           &fp_hash);
@@ -9153,6 +9249,19 @@ static void sink_end_work(void* user, const rsx_dispatch* r)
         memcpy(&bounds[0], &lo, sizeof bounds[0]);
         memcpy(&bounds[1], &hi, sizeof bounds[1]);
     }
+    int has_blend = g.be->set_blend_color != NULL;
+    float blend[4] = { 0, 0, 0, 0 };
+    if (has_blend) {
+        const u32 c  = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR);
+        const u32 c2 = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR2);
+        if (rs.rt_fp16) {
+            blend[0] = (float)(c & 0xFFFFu) / 65535.0f;  blend[1] = (float)(c >> 16) / 65535.0f;
+            blend[2] = (float)(c2 & 0xFFFFu) / 65535.0f; blend[3] = (float)(c2 >> 16) / 65535.0f;
+        } else {
+            blend[0] = (float)((c >> 16) & 0xFFu) / 255.0f; blend[1] = (float)((c >> 8) & 0xFFu) / 255.0f;
+            blend[2] = (float)(c & 0xFFu) / 255.0f;         blend[3] = (float)(c >> 24) / 255.0f;
+        }
+    }
     int has_bias = g.be->set_depth_bias != NULL;
     float bias[2] = { 0, 0 };
     u32 bias_bits = sf.depth_format == 1u ? 16u : 24u;
@@ -9229,9 +9338,11 @@ static void sink_end_work(void* user, const rsx_dispatch* r)
         memcpy(p->sc, sc, sizeof p->sc);
         p->stencil = stencil_ref;
         p->has_bounds = (u32)has_bounds;
+        p->has_blend = (u32)has_blend;
         p->has_bias = (u32)has_bias;
         p->bias_bits = bias_bits;
         memcpy(p->bounds, bounds, sizeof p->bounds);
+        memcpy(p->blend, blend, sizeof p->blend);
         memcpy(p->bias, bias, sizeof p->bias);
         p->track_color_mask = rs.color_mask ? 1u : 0u;
         p->track_depth_write = (zslot != ENG_INVALID && rs.depth_test && rs.depth_write) ? 1u : 0u;
@@ -9338,6 +9449,19 @@ mt_done:
         memcpy(&fmin, &lo, sizeof fmin);
         memcpy(&fmax, &hi, sizeof fmax);
         g.be->set_depth_bounds(g.be->user, fmin, fmax);
+    }
+    if (g.be->set_blend_color) {
+        const u32 c  = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR);
+        const u32 c2 = rsx_dsp_reg(&g.rsx, M_BLEND_COLOR2);
+        float k[4];
+        if (rs.rt_fp16) {
+            k[0] = (float)(c & 0xFFFFu) / 65535.0f;  k[1] = (float)(c >> 16) / 65535.0f;
+            k[2] = (float)(c2 & 0xFFFFu) / 65535.0f; k[3] = (float)(c2 >> 16) / 65535.0f;
+        } else {
+            k[0] = (float)((c >> 16) & 0xFFu) / 255.0f; k[1] = (float)((c >> 8) & 0xFFu) / 255.0f;
+            k[2] = (float)(c & 0xFFu) / 255.0f;         k[3] = (float)(c >> 24) / 255.0f;
+        }
+        g.be->set_blend_color(g.be->user, k);
     }
     if (g.be->set_depth_bias) {
         float slope = 0.0f, units = 0.0f;
@@ -9813,6 +9937,9 @@ int rsx_draw_engine_init(u32 width, u32 height)
     s_texcache_on = -1;
     s_tbloom_on = -1;
     memset(s_tbloom, 0, sizeof s_tbloom);
+    memset(s_surf_idx, 0, sizeof s_surf_idx);
+    memset(s_zdep_idx, 0, sizeof s_zdep_idx);
+    memset(&t_vpsize_memo, 0, sizeof t_vpsize_memo);
     (void)rsx_wprof_enabled();
     g.width  = width  ? width  : 1280;
     g.height = height ? height : 720;

@@ -166,7 +166,9 @@ static void sys_lwmutex_create(ppu_context* ctx)
 #define LWM_HASH 65536u
 /* Destroyed slots keep the open-addressed probe chain intact. */
 #define LWM_TOMBSTONE ((long)-1)
-static struct LwmSlot { volatile long addr; HANDLE sem; volatile long state;
+struct LwmWaiter { struct LwmWaiter* next; HANDLE ev; volatile long granted; };
+static struct LwmSlot { volatile long addr; volatile long qlock;
+    struct LwmWaiter* qhead; struct LwmWaiter* qtail; volatile long state;
     volatile long holder; volatile long long acq_us; volatile long long acq_fences;
     volatile unsigned long long acq_cpu_us; } g_lwm[LWM_HASH];
 extern "C" { extern volatile long long g_gcm_ref_pub_count;    /* cellGcmSys.c */
@@ -215,7 +217,9 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
         while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
         struct LwmSlot* r = nullptr;
         if (target->addr == 0 || target->addr == LWM_TOMBSTONE) {
-            target->sem = CreateSemaphoreA(NULL, 0, 1, NULL);   /* wake channel, empty */
+            target->qlock = 0;
+            target->qhead = nullptr;
+            target->qtail = nullptr;
             target->state = 0;                                   /* free */
             target->holder = 0;
             target->addr = (long)addr;   /* publish AFTER init (x86 TSO: readers see init) */
@@ -241,26 +245,34 @@ static int lwm_slot_free(uint32_t addr)
     if (sl) {
         if (sl->state != 0) rc = 0;
         else {
-            HANDLE h = sl->sem;
-            sl->sem = NULL;
+            sl->qlock = 0;
+            sl->qhead = nullptr;
+            sl->qtail = nullptr;
             sl->state = 0;
             sl->holder = 0;
             sl->addr = LWM_TOMBSTONE;
-            if (h) CloseHandle(h);
             rc = 1;
         }
     }
     _InterlockedExchange(&g_lwm_tab_lock, 0);
     return rc;
 }
-/* The lock itself is the slot's state word: 0 free, 1 held, 2 held with a
- * thread waiting (or that was). Taking a free lock and releasing one nobody
- * waits for are one atomic operation each; the semaphore only wakes a waiter,
- * which then tries again. Every lock and unlock used to go through the
- * semaphore, two kernel calls a pair: God of War HD makes some 320,000 pairs
- * in one frame when a fight's next wave spawns, and that frame took 360 ms.
- * A waiter that gives up leaves the word at 2, so the next release posts a
- * wake nobody takes; the next waiter consumes it and waits again. */
+/* The lock itself is the slot's state word: 0 free, 1 held, 2 held with
+ * threads queued. Taking a free lock and releasing one nobody waits for are
+ * one atomic operation each. A release with threads queued HANDS the lock to
+ * the oldest waiter (FIFO, matching lv2), so a thread dropping and re-taking
+ * the lock in a loop cannot starve other waiters (#822). */
+static inline void lwm_qlock(struct LwmSlot* sl)
+{
+    while (_InterlockedExchange(&sl->qlock, 1)) { while (sl->qlock) YieldProcessor(); }
+}
+static inline void lwm_qunlock(struct LwmSlot* sl) { _InterlockedExchange(&sl->qlock, 0); }
+static HANDLE lwm_thread_event(void)
+{
+    static thread_local HANDLE ev = NULL;
+    if (!ev) ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    return ev;
+}
 static int lwm_try(struct LwmSlot* sl)
 {
     return InterlockedCompareExchange(&sl->state, 1, 0) == 0;
@@ -270,21 +282,61 @@ static int lwm_acquire(struct LwmSlot* sl, uint64_t timeout_us)
 {
     if (lwm_try(sl)) return 1;
     const long long deadline = timeout_us ? lwm_now_us() + (long long)timeout_us : 0;
-    while (InterlockedExchange(&sl->state, 2) != 0) {
+    struct LwmWaiter w;
+    w.next = nullptr; w.ev = lwm_thread_event(); w.granted = 0;
+    lwm_qlock(sl);
+    for (;;) {
+        const long s = sl->state;
+        if (s == 0) {
+            if (InterlockedCompareExchange(&sl->state, 1, 0) == 0) { lwm_qunlock(sl); return 1; }
+        } else if (s == 2 || InterlockedCompareExchange(&sl->state, 2, 1) == 1) {
+            break;
+        }
+    }
+    if (sl->qtail) sl->qtail->next = &w; else sl->qhead = &w;
+    sl->qtail = &w;
+    lwm_qunlock(sl);
+    while (!w.granted) {
         DWORD ms = INFINITE;
         if (timeout_us) {
             const long long left = deadline - lwm_now_us();
-            if (left <= 0) return 0;
+            if (left <= 0) {
+                lwm_qlock(sl);
+                if (w.granted) { lwm_qunlock(sl); return 1; }
+                struct LwmWaiter* prev = nullptr;
+                for (struct LwmWaiter* p = sl->qhead; p; prev = p, p = p->next)
+                    if (p == &w) {
+                        if (prev) prev->next = w.next; else sl->qhead = w.next;
+                        if (sl->qtail == &w) sl->qtail = prev;
+                        break;
+                    }
+                if (!sl->qhead) InterlockedCompareExchange(&sl->state, 1, 2);
+                lwm_qunlock(sl);
+                return 0;
+            }
             const unsigned long long m = ((unsigned long long)left + 999) / 1000;
             ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m;
         }
-        WaitForSingleObject(sl->sem, ms);
+        WaitForSingleObject(w.ev, ms);
     }
     return 1;
 }
 static void lwm_release(struct LwmSlot* sl)
 {
-    if (InterlockedExchange(&sl->state, 0) == 2) ReleaseSemaphore(sl->sem, 1, NULL);
+    if (InterlockedCompareExchange(&sl->state, 0, 1) == 1) return;
+    lwm_qlock(sl);
+    struct LwmWaiter* w = sl->qhead;
+    if (!w) {
+        InterlockedExchange(&sl->state, 0);
+        lwm_qunlock(sl);
+        return;
+    }
+    sl->qhead = w->next;
+    if (!sl->qhead) { sl->qtail = nullptr; InterlockedExchange(&sl->state, 1); }
+    const HANDLE ev = w->ev;
+    w->granted = 1;
+    lwm_qunlock(sl);
+    SetEvent(ev);
 }
 /* Contention-probe window flag: 0 by default (prints stay bounded). A title's
  * diagnostic code may set it around a suspect wait to uncap the [LWM-BLOCK]

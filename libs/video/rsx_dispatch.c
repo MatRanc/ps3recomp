@@ -147,6 +147,7 @@ static void mark_class(rsx_dispatch* rsx, u32 method, u32 count, u8 klass)
 void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
 {
     memset(rsx, 0, sizeof(*rsx));
+    rsx->vp_wgen = 1;
     if (sink)
         rsx->sink = *sink;
 
@@ -244,6 +245,7 @@ void rsx_dispatch_seed_transform_program(rsx_dispatch* rsx, const u32* words, u3
     if (count > RSX_DSP_VP_WORDS)
         count = RSX_DSP_VP_WORDS;
     memcpy(rsx->vp, words, count * sizeof(u32));
+    rsx->vp_wgen++;
 }
 
 void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, u32 count)
@@ -372,8 +374,10 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
         const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
         u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
         const u32 pos = *load * 4 + lane;
-        if (pos < RSX_DSP_VP_WORDS)
+        if (pos < RSX_DSP_VP_WORDS && rsx->vp[pos] != arg) {
             rsx->vp[pos] = arg;
+            rsx->vp_wgen++;
+        }
         if (lane == 3)
             (*load)++;
         return;
@@ -531,8 +535,13 @@ static u32 dsp_upload_run(rsx_dispatch* rsx, u32 m, const u8* src, u32 count)
         rsx->seen[r + k]++;
         rsx->regs[r + k] = dsp_be32(src + k * 4);
     }
-    if (start < room)
-        memcpy(dst + start, &rsx->regs[r], (n < room - start ? n : room - start) * 4);
+    if (start < room) {
+        const u32 copy_n = n < room - start ? n : room - start;
+        if (dst != rsx->vp || memcmp(dst + start, &rsx->regs[r], copy_n * 4) != 0) {
+            memcpy(dst + start, &rsx->regs[r], copy_n * 4);
+            if (dst == rsx->vp) rsx->vp_wgen++;
+        }
+    }
     if (dst == rsx->vp)
         rsx->regs[M_VP_UPLOAD_FROM_ID >> 2] += ((w0 & 3) + n) >> 2;
     return n;

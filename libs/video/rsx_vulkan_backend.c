@@ -163,7 +163,7 @@ static inline unsigned long long vk_mono_ns(void)
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) \
     X(vkCmdBindVertexBuffers) X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) \
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw) X(vkCmdDispatch) \
-    X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) X(vkCmdSetDepthBias) \
+    X(vkCmdSetStencilReference) X(vkCmdSetDepthBounds) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
     X(vkCmdBindIndexBuffer) X(vkCmdDrawIndexed) \
     X(vkCreateSemaphore) X(vkDestroySemaphore) X(vkCmdBlitImage)
 /* Window-system entry points, loaded only when a window was requested, so a
@@ -922,7 +922,7 @@ static int s_pass_open;
 static VkRenderPass s_pass_rp;
 static VkFramebuffer s_pass_fb;
 /* PS3RECOMP_VK_DRAW_STATE: dynamic state last set inside the open pass. */
-static struct { int valid; VkPipeline pipe; VkViewport vp; VkRect2D sc; u32 sref; float db[2]; float dbias[2]; } s_pass_st;
+static struct { int valid; VkPipeline pipe; VkViewport vp; VkRect2D sc; u32 sref; float db[2]; float dbias[2]; float bcol[4]; } s_pass_st;
 
 /* PS3RECOMP_VK_DEPTH_BIAS=1 (read once: pipelines bake it): engine pipelines
  * take the guest's polygon offset as dynamic depth bias. Without it shadow
@@ -3990,16 +3990,19 @@ typedef struct {
 static vk_cube_rt s_cube_rt[VK_CUBE_RT_CACHE];
 static unsigned long long s_cube_rt_tick;
 
-/* Copy each face window into one layer of the cube image, in command order,
- * and wait: the sources may include writes recorded earlier in the current
- * batch, and the draw that samples the cube follows this call. */
+/* Copy each face window into one layer of the cube image, in command order.
+ * When PS3RECOMP_VK_BATCH_CREATES=1 and draw batching is active, join the open
+ * batch (matching vk_eng_color_snapshot / vk_eng_depth_snapshot) instead of
+ * flushing and waiting for the GPU on every cube probe refresh. */
 static int vk_cube_rt_copy(u32 handle, const rsx_be_cube_face faces[6], u32 w, u32 h)
 {
     vk_eng_obj* dst = vk_eng_get(handle, VK_ENG_TEXTURE);
     if (!dst || !dst->cube) return -1;
     for (u32 f = 0; f < 6; f++)
         if (!vk_eng_get(faces[f].handle, VK_ENG_COLOR)) return -1;
-    if (vk_begin()) return -1;
+    const int jn = vk_batch_creates();
+    if (vk_begin_j(jn)) return -1;
+    if (jn) vk_cmd_after_everything(s_vk.cmd);
     for (u32 f = 0; f < 6; f++)
         vk_barrier_image(s_eobj[faces[f].handle].im.img, VK_IMAGE_ASPECT_COLOR_BIT,
                          VK_IMAGE_LAYOUT_GENERAL);
@@ -4016,7 +4019,7 @@ static int vk_cube_rt_copy(u32 handle, const rsx_be_cube_face faces[6], u32 w, u
                         dst->im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
     }
     vk_barrier_image(dst->im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    return vk_submit_and_wait();
+    return vk_end_j(jn);
 }
 
 static u32 vk_eng_cube_target_view(void* user, u32 location, u32 offset,
@@ -4412,6 +4415,7 @@ typedef struct vk_e2_state {
     u32          stencil_ref;
     float        depth_bounds[2];     /* min, max for the next draw */
     float        depth_bias[2];       /* constant, slope for the next draw (PS3RECOMP_VK_DEPTH_BIAS) */
+    float        blend_color[4];      /* r, g, b, a blend constant for the next draw (#782) */
     vk_buffer    indices;
     u32          warned;
     /* Unbatched descriptor sets (allocated on demand for !batched draws) and
@@ -4775,6 +4779,10 @@ static VkBlendFactor vk_gcm_blend_factor(u32 f)
     case 0x0306: return VK_BLEND_FACTOR_DST_COLOR;
     case 0x0307: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
     case 0x0308: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    case 0x8001: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+    case 0x8002: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case 0x8003: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    case 0x8004: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
     default:     return VK_BLEND_FACTOR_ONE;
     }
 }
@@ -5131,9 +5139,10 @@ static VkPipeline vk_eng_variant_create(vk_eng_pipe* P, u32 topo_idx)
     VkPipelineColorBlendStateCreateInfo cb = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = P->rt_count, .pAttachments = cba };
-    VkDynamicState dyn[5] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                              VK_DYNAMIC_STATE_STENCIL_REFERENCE };
-    u32 ndyn = 3;
+    VkDynamicState dyn[6] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                              VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                              VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+    u32 ndyn = 4;
     if (s_vk.depth_bounds_ok) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
     if (vk_depth_bias_on()) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
     VkPipelineDynamicStateCreateInfo dy = {
@@ -5344,6 +5353,11 @@ static void vk_eng_set_depth_bias(void* user, float slope, float units, u32 dept
     vk_bind_user(user);
     s_e2.depth_bias[0] = depth_bits == 16u ? units * 256.0f : units;
     s_e2.depth_bias[1] = slope;
+}
+static void vk_eng_set_blend_color(void* user, const float rgba[4])
+{
+    vk_bind_user(user);
+    if (rgba) memcpy(s_e2.blend_color, rgba, sizeof s_e2.blend_color);
 }
 
 static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
@@ -6177,12 +6191,15 @@ static int vk_eng_draw_from(rsx_topology topology, const void* vertices,
         pvkCmdSetScissor(s_vk.cmd, 0, 1, &sc);
     if (!(ds_on && s_pass_st.sref == sref))
         pvkCmdSetStencilReference(s_vk.cmd, VK_STENCIL_FACE_FRONT_AND_BACK, sref);
+    if (!(ds_on && !memcmp(s_pass_st.bcol, s_e2.blend_color, sizeof s_pass_st.bcol)))
+        pvkCmdSetBlendConstants(s_vk.cmd, s_e2.blend_color);
     if (s_vk.depth_bounds_ok && !(ds_on && !memcmp(s_pass_st.db, s_e2.depth_bounds, sizeof s_pass_st.db)))
         pvkCmdSetDepthBounds(s_vk.cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
     if (vk_depth_bias_on() && !(ds_on && !memcmp(s_pass_st.dbias, s_e2.depth_bias, sizeof s_pass_st.dbias)))
         pvkCmdSetDepthBias(s_vk.cmd, s_e2.depth_bias[0], 0.0f, s_e2.depth_bias[1]);
     if (keep) {
         s_pass_st.pipe = pipe; s_pass_st.vp = vp; s_pass_st.sc = sc; s_pass_st.sref = sref;
+        memcpy(s_pass_st.bcol, s_e2.blend_color, sizeof s_pass_st.bcol);
         memcpy(s_pass_st.db, s_e2.depth_bounds, sizeof s_pass_st.db);
         memcpy(s_pass_st.dbias, s_e2.depth_bias, sizeof s_pass_st.dbias);
         s_pass_st.valid = 1;
@@ -6508,6 +6525,7 @@ static int vk_mt_draw(vk_mt_ctx* c, rsx_topology topology, const void* vertices,
     pvkCmdSetViewport(c->cmd, 0, 1, &vp);
     pvkCmdSetScissor(c->cmd, 0, 1, &sc);
     pvkCmdSetStencilReference(c->cmd, VK_STENCIL_FACE_FRONT_AND_BACK, s_e2.stencil_ref & 0xFFu);
+    pvkCmdSetBlendConstants(c->cmd, s_e2.blend_color);
     if (s_vk.depth_bounds_ok)
         pvkCmdSetDepthBounds(c->cmd, s_e2.depth_bounds[0], s_e2.depth_bounds[1]);
     if (vk_depth_bias_on())
@@ -6585,6 +6603,7 @@ static const rsx_draw_backend s_vk_engine_backend = {
     .set_scissor          = vk_eng_set_scissor,
     .set_stencil_ref      = vk_eng_set_stencil_ref,
     .set_depth_bounds     = vk_eng_set_depth_bounds,
+    .set_blend_color      = vk_eng_set_blend_color,
     .set_depth_bias       = vk_eng_set_depth_bias,
     .draw                 = vk_eng_draw,
     .draw_fill            = vk_eng_draw_fill,

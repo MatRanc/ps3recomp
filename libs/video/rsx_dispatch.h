@@ -138,6 +138,10 @@ struct rsx_dispatch {
      * registers rsx_dsp_get_texture reads (and by seeding), so an unchanged
      * count means an unchanged decode. */
     u32 tex_wgen[RSX_DSP_NUM_TEXTURES];
+    /* Transform program write generation: bumped whenever vp[] is written
+     * (upload, seed, or state restore) so VP size/input/hash memos skip
+     * scanning and memcmp while vp[] is untouched. */
+    u64 vp_wgen;
 
     /* INLINE_ARRAY accumulation, reset at every BEGIN_END(prim). A fixed
      * buffer rather than a grown allocation because rsx_dispatch_init
