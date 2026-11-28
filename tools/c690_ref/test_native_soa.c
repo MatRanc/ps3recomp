@@ -113,7 +113,7 @@ static void (*find_fn(uint32_t addr))(spu_context*)
 
 static int fn_is_loop_exit(uint32_t lsa)
 {
-    return lsa == 0x76B8u || lsa == 0x7998u || lsa == 0x7C18u || lsa == 0x8160u ||
+    return lsa == 0x6D68u || lsa == 0x76B8u || lsa == 0x7998u || lsa == 0x7C18u || lsa == 0x8160u ||
            lsa == 0xA798u || lsa == 0xB268u || lsa == 0xB830u;
 }
 
@@ -195,8 +195,9 @@ static int replay_fn(int argc, char** argv, uint32_t lsa)
             if ((i < dead || i >= sp) && nat_ls[i] != ctx.ls_store[i] && !bad++) first = i;
         int gpr_bad = -1;
         const int check_all_gpr = fn_is_loop_exit(lsa);
+        const int volatile_lo = (lsa == 0xD080u || lsa == 0xF520u) ? 2 : 8;
         for (int r = 0; r < 128; r++) {
-            if (!check_all_gpr && r >= 8 && r < 80) continue;
+            if (!check_all_gpr && r >= volatile_lo && r < 80) continue;
             if (memcmp(&gpr0[r], &ctx.gpr[r], 16) != 0) { gpr_bad = r; break; }
         }
         if (bad || gpr_bad != -1 || (pc0 & SPU_LS_MASK) != (ctx.pc & SPU_LS_MASK)) {

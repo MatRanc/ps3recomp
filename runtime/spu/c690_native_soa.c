@@ -70,17 +70,38 @@ SOA_INL void soa_idx(const uint8_t* ls, uint32_t a, uint32_t ix[3])
     ix[2] = (uint32_t)p[4] << 8 | p[5];
 }
 
+SOA_INL __m256i soa_cflts256_172(__m256 x)
+{
+    const __m256i xi = _mm256_castps_si256(x);
+    const __m256i v = _mm256_cvttps_epi32(_mm256_mul_ps(x, _mm256_set1_ps(2.0f)));
+    const __m256i neg = _mm256_srai_epi32(xi, 31);
+    const __m256i fix = _mm256_andnot_si256(neg, _mm256_cmpeq_epi32(v, _mm256_set1_epi32((int)0x80000000u)));
+    return _mm256_xor_si256(v, fix);
+}
+
 /* The float twins' helpers, as tools/spu_ftz_twin.py emits them into the
  * generated modules (FTZ_PREAMBLE / APPROX_PREAMBLE). Keep in step with it:
  * shadow mode reports any drift. */
 SOA_INL __m128 soa_ps(u128 a) { return _mm_loadu_ps((const float*)a._u32); }
 SOA_INL u128 soa_fu(__m128 v) { u128 r; _mm_storeu_ps((float*)r._u32, v); return r; }
+SOA_INL u128 soa_fcgt_daz(u128 a, u128 b)
+{
+    const __m128i exp_mask = _mm_set1_epi32(0x7F800000);
+    const __m128i huge = _mm_or_si128(
+        _mm_cmpeq_epi32(_mm_and_si128(soa_m(a), exp_mask), exp_mask),
+        _mm_cmpeq_epi32(_mm_and_si128(soa_m(b), exp_mask), exp_mask));
+    if (__builtin_expect(_mm_movemask_epi8(huge) == 0, 1))
+        return soa_fu(_mm_cmpgt_ps(soa_ps(a), soa_ps(b)));
+    return spu_fcgt(a, b);
+}
 SOA_INL u128 soa_hw(__m128 v) { return soa_fu(_mm_andnot_ps(_mm_cmpeq_ps(v, _mm_setzero_ps()), v)); }
+SOA_INL u128 hw_fa(u128 a, u128 b) { return soa_hw(_mm_add_ps(soa_ps(a), soa_ps(b))); }
 SOA_INL u128 hw_fs(u128 a, u128 b) { return soa_hw(_mm_sub_ps(soa_ps(a), soa_ps(b))); }
 SOA_INL u128 hw_fm(u128 a, u128 b) { return soa_hw(_mm_mul_ps(soa_ps(a), soa_ps(b))); }
 SOA_INL u128 hw_fma(u128 a, u128 b, u128 c)  { return soa_hw(_mm_fmadd_ps(soa_ps(a), soa_ps(b), soa_ps(c))); }
 SOA_INL u128 hw_fms(u128 a, u128 b, u128 c)  { return soa_hw(_mm_fmsub_ps(soa_ps(a), soa_ps(b), soa_ps(c))); }
 SOA_INL u128 hw_fnms(u128 a, u128 b, u128 c) { return soa_hw(_mm_fnmadd_ps(soa_ps(a), soa_ps(b), soa_ps(c))); }
+SOA_INL u128 ap_fa(u128 a, u128 b) { return soa_fu(_mm_add_ps(soa_ps(a), soa_ps(b))); }
 SOA_INL u128 ap_fs(u128 a, u128 b) { return soa_fu(_mm_sub_ps(soa_ps(a), soa_ps(b))); }
 SOA_INL u128 ap_fm(u128 a, u128 b) { return soa_fu(_mm_mul_ps(soa_ps(a), soa_ps(b))); }
 SOA_INL u128 ap_fma(u128 a, u128 b, u128 c)  { return soa_fu(_mm_fmadd_ps(soa_ps(a), soa_ps(b), soa_ps(c))); }
@@ -114,6 +135,7 @@ SOA_INL u128 ap_fi(u128 a, u128 b)
 }
 
 #define K(n) soa0_##n
+#define FA spu_fa
 #define FS spu_fs
 #define FM spu_fm
 #define FMA spu_fma
@@ -122,22 +144,38 @@ SOA_INL u128 ap_fi(u128 a, u128 b)
 #define FRSQEST spu_frsqest
 #define FREST spu_frest
 #define FI spu_fi
+#define CULL_HAS_DAZ 0
+#define CULL_IS_APPROX 0
+#define CULL_FCGT spu_fcgt
 #include "c690_soa_kernels.inc"
+#include "c690_cull_kernels.inc"
+#include "c690_unpack_kernels.inc"
 #undef K
+#undef FA
 #undef FS
 #undef FM
 #undef FMA
 #undef FMS
 #undef FNMS
+#undef CULL_HAS_DAZ
+#undef CULL_IS_APPROX
+#undef CULL_FCGT
 
 #define K(n) soa1_##n
+#define FA hw_fa
 #define FS hw_fs
 #define FM hw_fm
 #define FMA hw_fma
 #define FMS hw_fms
 #define FNMS hw_fnms
+#define CULL_HAS_DAZ 1
+#define CULL_IS_APPROX 0
+#define CULL_FCGT soa_fcgt_daz
 #include "c690_soa_kernels.inc"
+#include "c690_cull_kernels.inc"
+#include "c690_unpack_kernels.inc"
 #undef K
+#undef FA
 #undef FS
 #undef FM
 #undef FMA
@@ -146,8 +184,12 @@ SOA_INL u128 ap_fi(u128 a, u128 b)
 #undef FRSQEST
 #undef FREST
 #undef FI
+#undef CULL_HAS_DAZ
+#undef CULL_IS_APPROX
+#undef CULL_FCGT
 
 #define K(n) soa2_##n
+#define FA ap_fa
 #define FS ap_fs
 #define FM ap_fm
 #define FMA ap_fma
@@ -156,7 +198,12 @@ SOA_INL u128 ap_fi(u128 a, u128 b)
 #define FRSQEST ap_frsqest
 #define FREST ap_frest
 #define FI ap_fi
+#define CULL_HAS_DAZ 1
+#define CULL_IS_APPROX 1
+#define CULL_FCGT soa_fcgt_daz
 #include "c690_soa_kernels.inc"
+#include "c690_cull_kernels.inc"
+#include "c690_unpack_kernels.inc"
 #include "c690_output_kernels.inc"
 
 #define C690_IMAGE_ID 6
@@ -179,8 +226,77 @@ static int soa_mode(void)
     return s_env;
 }
 
+static uint32_t soa_be32(const uint8_t* p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+}
+static void soa_put_be32(uint8_t* p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+
+/* Native 0xF520 (index-run RLE expander + 0xE6B8 bump alloc): integer-only,
+ * identical across all 3 float twins. */
+static int soa_rle_f520(const spu_context* ctx, uint8_t* ls)
+{
+    const uint32_t r3 = ctx->gpr[3]._u32[0];
+    if ((r3 & 3u) || r3 + 0x3B8u > SPU_LS_SIZE) return 0;
+    const uint32_t old_ptr = soa_be32(ls + r3 + 0x3B0u);
+    uint32_t cur = old_ptr ? old_ptr : soa_be32(ls + r3 + 0xA0u);
+    const uint32_t lim = soa_be32(ls + r3 + 0xB0u);
+    const uint32_t n100 = soa_be32(ls + r3 + 0x100u);
+    const uint32_t alloc_sz = ((n100 << 1) + 15u) & ~15u;
+    const uint32_t next_cur = cur + alloc_sz;
+    /* Fall back to lifted if allocation overflows the bump limit (0xE734 trap). */
+    if (next_cur < cur || next_cur > lim || cur + alloc_sz > SPU_LS_SIZE) return 0;
+
+    const uint32_t offset = ctx->gpr[4]._u32[0] & 0xFFFFu;
+    const uint32_t count = (ctx->gpr[4]._u32[1] >> 16) & 0xFFFFu;
+    uint32_t src_base = 0;
+    if (count) {
+        src_base = (soa_be32(ls + r3 + 0x90u) + offset) & SPU_LS_MASK;
+        if (src_base + count * 2u > SPU_LS_SIZE) return 0;
+        /* Pre-check total output span before mutating LS so fallback is clean. */
+        uint32_t check_tot = 0;
+        for (uint32_t i = 0; i < count; i++)
+            check_tot += ls[src_base + i * 2u + 1u] & 63u;
+        if (cur + check_tot * 2u > SPU_LS_SIZE) return 0;
+    }
+
+    soa_put_be32(ls + r3 + 0xA0u, next_cur);
+    soa_put_be32(ls + r3 + 0x3B0u, cur);
+
+    uint32_t total = 0;
+    if (count) {
+        uint8_t* dp = ls + cur;
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t* sp = ls + src_base + i * 2u;
+            const uint32_t w = ((uint32_t)sp[0] << 8) | sp[1];
+            const uint32_t run = w & 63u;
+            total += run;
+            if (!run) continue;
+            uint32_t val = (w >> 2) & 16368u;
+            for (uint32_t j = 0; j < run; j++) {
+                dp[0] = (uint8_t)(val >> 8);
+                dp[1] = (uint8_t)val;
+                dp += 2;
+                val = (val + 16u) & 0xFFFFu;
+            }
+        }
+    }
+    soa_put_be32(ls + r3 + 0x3B4u, total);
+    const uint32_t sp = ctx->gpr[1]._u32[0] & SPU_LS_MASK;
+    if (sp + 0x20u <= SPU_LS_SIZE) soa_st(ls, sp + 0x10u, ctx->gpr[0]);
+    return 1;
+}
+
 /* Run the kernel for lsa on ls with ctx's argument registers. 0 = not a
  * layout the kernels cover (the caller runs the lifted body). */
+static unsigned long long s_d080_nat, s_d080_fb, s_f520_nat, s_f520_fb, s_6d68_nat, s_6d68_fb;
+static unsigned long long s_d080_fbr[5];
+
 static int soa_run(const spu_context* ctx, uint8_t* ls, uint32_t lsa, int variant)
 {
 #define R(n) (ctx->gpr[n]._u32[0])
@@ -204,11 +320,34 @@ static int soa_run(const spu_context* ctx, uint8_t* ls, uint32_t lsa, int varian
         if (((R(3) | R(4) | R(5)) & 0xFu) || (R(8) & 7u) || R(7) > R(6)) return 0;
         DISPATCH(tangents(ls, R(3), R(4), R(5), R(6), R(7), R(8), soa_sh(ctx->gpr[9], 0)));
         return 1;
+    case 0xD080u: {
+        int ok = 0;
+        switch (variant) {
+        case 0: ok = soa0_cull_d080(ls, R(3), R(4), R(5), R(6), R(7), R(8), R(9), R(10)); break;
+        case 1: ok = soa1_cull_d080(ls, R(3), R(4), R(5), R(6), R(7), R(8), R(9), R(10)); break;
+        case 2: ok = soa2_cull_d080(ls, R(3), R(4), R(5), R(6), R(7), R(8), R(9), R(10)); break;
+        default: return 0;
+        }
+        if (ok < 0) {
+            const int r = -ok;
+            if (r >= 1 && r <= 4) __atomic_fetch_add(&s_d080_fbr[r], 1ull, __ATOMIC_RELAXED);
+            return 0;
+        }
+        if (ok == 1) {
+            const uint32_t sp = R(1) & SPU_LS_MASK;
+            if (sp + 0x20u <= SPU_LS_SIZE) soa_st(ls, sp + 0x10u, ctx->gpr[0]);
+        }
+        return ok > 0;
+    }
+    case 0xF520u:
+        return soa_rle_f520(ctx, ls);
     }
     return 0;
 #undef DISPATCH
 #undef R
 }
+
+extern void spu_drain_call(spu_context* ctx, uint32_t return_pc);
 
 int c690_soa_run_ls(const struct spu_context* ctx, uint8_t* ls, uint32_t lsa, int variant)
 {
@@ -217,14 +356,16 @@ int c690_soa_run_ls(const struct spu_context* ctx, uint8_t* ls, uint32_t lsa, in
 
 static void soa_report(const char* tag)
 {
-    fprintf(stderr, "[c690-soa] %s native=%llu fallback=%llu shadow=%llu mismatch=%llu\n",
-            tag, s_native, s_fallback, s_shadow, s_mismatch);
+    fprintf(stderr, "[c690-soa] %s native=%llu fallback=%llu shadow=%llu mismatch=%llu (d080=%llu/%llu[aln=%llu r9=%llu vtx=%llu msaa=%llu] f520=%llu/%llu u6d68=%llu/%llu)\n",
+            tag, s_native, s_fallback, s_shadow, s_mismatch,
+            s_d080_nat, s_d080_fb, s_d080_fbr[1], s_d080_fbr[2], s_d080_fbr[3], s_d080_fbr[4],
+            s_f520_nat, s_f520_fb, s_6d68_nat, s_6d68_fb);
     fflush(stderr);
 }
 
 static int soa_is_out(uint32_t lsa)
 {
-    return lsa == 0x7998u || lsa == 0x8160u;
+    return lsa == 0x7998u || lsa == 0x8160u || lsa == 0x6D68u;
 }
 
 static int soa_out_run(spu_context* ctx, uint8_t* ls, uint32_t lsa, int variant, uint32_t* exit_pc)
@@ -237,14 +378,28 @@ static int soa_out_run(spu_context* ctx, uint8_t* ls, uint32_t lsa, int variant,
         case 2: *exit_pc = soa_out_8160_v2(ctx, ls); return 1;
         }
     }
+    if (lsa == 0x6D68u) {
+        int ok = 0;
+        switch (variant) {
+        case 0: ok = soa0_unpack_6d68(ctx, ls); break;
+        case 1: ok = soa1_unpack_6d68(ctx, ls); break;
+        case 2: ok = soa2_unpack_6d68(ctx, ls); break;
+        }
+        if (ok) { *exit_pc = ctx->gpr[0]._u32[0]; return 1; }
+    }
     return 0;
 }
 
 static void soa_shadow(spu_context* ctx, uint32_t lsa, int variant, void (*body)(spu_context*))
 {
     static SPU_THREAD_LOCAL uint8_t* t_ls;
+    static SPU_THREAD_LOCAL uint8_t* t_in_ls;
     if (!t_ls && !(t_ls = (uint8_t*)malloc(SPU_LS_SIZE))) { body(ctx); return; }
+    if (!t_in_ls) t_in_ls = (uint8_t*)malloc(SPU_LS_SIZE);
     memcpy(t_ls, ctx->ls, SPU_LS_SIZE);
+    if (t_in_ls) memcpy(t_in_ls, ctx->ls, SPU_LS_SIZE);
+    u128 in_gpr[128];
+    if (lsa == 0xD080u) memcpy(in_gpr, ctx->gpr, sizeof(in_gpr));
     const uint32_t sp = ctx->gpr[1]._u32[0] & SPU_LS_MASK;
     int ran = 0;
     uint32_t nat_pc = 0;
@@ -265,12 +420,24 @@ static void soa_shadow(spu_context* ctx, uint32_t lsa, int variant, void (*body)
         do { body(ctx); } while ((ctx->pc & SPU_LS_MASK) == lsa);
         ctx->steps = saved_steps;
     } else {
+        const uint32_t ret_pc = ctx->gpr[0]._u32[0];
         ran = soa_run(ctx, t_ls, lsa, variant);
         body(ctx);
+        if (lsa == 0xD080u || lsa == 0xF520u) spu_drain_call(ctx, ret_pc);
     }
-    if (!ran) { __atomic_fetch_add(&s_fallback, 1ull, __ATOMIC_RELAXED); return; }
+    if (!ran) {
+        __atomic_fetch_add(&s_fallback, 1ull, __ATOMIC_RELAXED);
+        if (lsa == 0xD080u) __atomic_fetch_add(&s_d080_fb, 1ull, __ATOMIC_RELAXED);
+        else if (lsa == 0xF520u) __atomic_fetch_add(&s_f520_fb, 1ull, __ATOMIC_RELAXED);
+        else if (lsa == 0x6D68u) __atomic_fetch_add(&s_6d68_fb, 1ull, __ATOMIC_RELAXED);
+        return;
+    }
+    if (lsa == 0xD080u) __atomic_fetch_add(&s_d080_nat, 1ull, __ATOMIC_RELAXED);
+    else if (lsa == 0xF520u) __atomic_fetch_add(&s_f520_nat, 1ull, __ATOMIC_RELAXED);
+    else if (lsa == 0x6D68u) __atomic_fetch_add(&s_6d68_nat, 1ull, __ATOMIC_RELAXED);
     /* The callee's frame below sp is dead and not reproduced. */
-    const uint32_t dead = sp >= 0x60u ? sp - 0x60u : 0;
+    const uint32_t frame_sz = (lsa == 0xD080u) ? 0x140u : (lsa == 0xF520u) ? 0xC0u : 0x60u;
+    const uint32_t dead = sp >= frame_sz ? sp - frame_sz : 0;
     size_t bad = 0, first = 0;
     if (memcmp(t_ls, ctx->ls, dead) || memcmp(t_ls + sp, ctx->ls + sp, SPU_LS_SIZE - sp))
         for (size_t i = 0; i < SPU_LS_SIZE; i++)
@@ -294,6 +461,19 @@ static void soa_shadow(spu_context* ctx, uint32_t lsa, int variant, void (*body)
             for (int i = 0; i < 16; i++) fprintf(stderr, "%02X", t_ls[b + i]);
             fprintf(stderr, " lifted ");
             for (int i = 0; i < 16; i++) fprintf(stderr, "%02X", ctx->ls[b + i]);
+            if (lsa == 0xD080u && t_in_ls) {
+                const uint32_t r4 = in_gpr[4]._u32[0] & SPU_LS_MASK;
+                const uint32_t r5 = in_gpr[5]._u32[0] & SPU_LS_MASK;
+                const uint32_t r7 = in_gpr[7]._u32[0] & SPU_LS_MASK;
+                const u128 cq = soa_ld(t_in_ls, r4);
+                const u128 vp = soa_ld(t_in_ls, r5);
+                fprintf(stderr, " | r3=%X r4=%X r5=%X r6=%X r7=%X r8=%X r9=%X r10=%X tris=%u verts=%u vp0=%08X out_n=%u out_l=%u r7b=%02X",
+                        in_gpr[3]._u32[0], r4, r5, in_gpr[6]._u32[0], in_gpr[7]._u32[0],
+                        in_gpr[8]._u32[0], in_gpr[9]._u32[0], in_gpr[10]._u32[0],
+                        cq._u32[0], cq._u32[1], vp._u32[0],
+                        soa_be32(t_ls + r4 + 8u), soa_be32(ctx->ls + r4 + 8u),
+                        ((int32_t)in_gpr[7]._u32[0] > 0 && r7 < SPU_LS_SIZE) ? t_in_ls[r7] : 0u);
+            }
             fprintf(stderr, "\n");
         }
     }
@@ -303,25 +483,31 @@ static void soa_shadow(spu_context* ctx, uint32_t lsa, int variant, void (*body)
 int c690_soa_try(spu_context* ctx, uint32_t lsa, int variant, void (*body)(spu_context*))
 {
     const int mode = soa_mode();
-    if (__builtin_expect(!mode, 1)) return 0;
+    if (__builtin_expect(!mode, 0)) return 0;
     if (!ctx || ctx->image_id != C690_IMAGE_ID || !ctx->ls) return 0;
     if (mode == 2) { soa_shadow(ctx, lsa, variant, body); return 1; }
     if (soa_is_out(lsa)) {
         uint32_t exit_pc = 0;
         if (!soa_out_run(ctx, ctx->ls, lsa, variant, &exit_pc)) {
             __atomic_fetch_add(&s_fallback, 1ull, __ATOMIC_RELAXED);
+            if (lsa == 0x6D68u) __atomic_fetch_add(&s_6d68_fb, 1ull, __ATOMIC_RELAXED);
             return 0;
         }
         __atomic_fetch_add(&s_native, 1ull, __ATOMIC_RELAXED);
+        if (lsa == 0x6D68u) __atomic_fetch_add(&s_6d68_nat, 1ull, __ATOMIC_RELAXED);
         ctx->pc = exit_pc;
-        g_spu_trampoline_fn = spu_indirect_branch;
+        if (ctx->host_depth == 0 || lsa != 0x6D68u) g_spu_trampoline_fn = spu_indirect_branch;
         return 1;
     }
     if (!soa_run(ctx, ctx->ls, lsa, variant)) {
         __atomic_fetch_add(&s_fallback, 1ull, __ATOMIC_RELAXED);
+        if (lsa == 0xD080u) __atomic_fetch_add(&s_d080_fb, 1ull, __ATOMIC_RELAXED);
+        else if (lsa == 0xF520u) __atomic_fetch_add(&s_f520_fb, 1ull, __ATOMIC_RELAXED);
         return 0;
     }
     __atomic_fetch_add(&s_native, 1ull, __ATOMIC_RELAXED);
+    if (lsa == 0xD080u) __atomic_fetch_add(&s_d080_nat, 1ull, __ATOMIC_RELAXED);
+    else if (lsa == 0xF520u) __atomic_fetch_add(&s_f520_nat, 1ull, __ATOMIC_RELAXED);
     /* What the lifted body's terminal SPU_RET publishes. */
     ctx->pc = ctx->gpr[0]._u32[0];
     if (ctx->host_depth == 0) g_spu_trampoline_fn = spu_indirect_branch;

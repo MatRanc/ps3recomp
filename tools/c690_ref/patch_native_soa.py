@@ -50,7 +50,7 @@ def main() -> int:
         s = s.replace(head, head + call % ("FDA0", p, "FDA0"))
         changed += 1
 
-    for lsa in ("FA20", "FA58", "FCB8", "7998", "8160"):
+    for lsa in ("FA20", "FA58", "FCB8", "6D68", "7998", "8160", "D080", "F520"):
         if f"c690_soa_try(ctx, 0x{lsa}u" in s:
             continue
         head = f"void {p}{lsa}(spu_context* ctx) {{\n"
@@ -62,7 +62,7 @@ def main() -> int:
         changed += 1
 
     if TAG not in s:
-        i = min(s.index(f"void {p}{lsa}_body(spu_context* ctx);\n") for lsa in ("7998", "8160", "FA20", "FA58", "FCB8", "FDA0"))
+        i = min(s.index(f"void {p}{lsa}_body(spu_context* ctx);\n") for lsa in ("6D68", "7998", "8160", "D080", "F520", "FA20", "FA58", "FCB8", "FDA0"))
         s = s[:i] + DECL + s[i:]
         changed += 1
 
