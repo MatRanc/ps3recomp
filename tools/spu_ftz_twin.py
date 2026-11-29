@@ -59,6 +59,21 @@ static inline u128 spu_hw_fm(u128 a, u128 b) { return spu_hw_st(_mm_mul_ps(spu_h
 static inline u128 spu_hw_fma(u128 a, u128 b, u128 c)  { return spu_hw_st(_mm_fmadd_ps(spu_hw_ld(a), spu_hw_ld(b), spu_hw_ld(c))); }
 static inline u128 spu_hw_fms(u128 a, u128 b, u128 c)  { return spu_hw_st(_mm_fmsub_ps(spu_hw_ld(a), spu_hw_ld(b), spu_hw_ld(c))); }
 static inline u128 spu_hw_fnms(u128 a, u128 b, u128 c) { return spu_hw_st(_mm_fnmadd_ps(spu_hw_ld(a), spu_hw_ld(b), spu_hw_ld(c))); }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+static inline float32x4_t spu_hw_ftz(float32x4_t v) {
+    return vbslq_f32(vceqzq_f32(v), vdupq_n_f32(0.0f), v);
+}
+static inline float32x4_t spu_hw_ld(u128 a) { return vld1q_f32((const float*)a._u32); }
+static inline u128 spu_hw_st(float32x4_t v) {
+    u128 r; vst1q_f32((float*)r._u32, spu_hw_ftz(v)); return r;
+}
+static inline u128 spu_hw_fa(u128 a, u128 b) { return spu_hw_st(vaddq_f32(spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fs(u128 a, u128 b) { return spu_hw_st(vsubq_f32(spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fm(u128 a, u128 b) { return spu_hw_st(vmulq_f32(spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fma(u128 a, u128 b, u128 c)  { return spu_hw_st(vfmaq_f32(spu_hw_ld(c), spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fms(u128 a, u128 b, u128 c)  { return spu_hw_st(vfmaq_f32(vnegq_f32(spu_hw_ld(c)), spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fnms(u128 a, u128 b, u128 c) { return spu_hw_st(vfmsq_f32(spu_hw_ld(c), spu_hw_ld(a), spu_hw_ld(b))); }
 #else
 /* No FMA: fall back to the exact helpers; the twin is then identical. */
 #define spu_hw_fa spu_fa
@@ -115,6 +130,43 @@ static inline u128 spu_ap_fi(u128 a, u128 b) {
     return r;
 }
 /* The base helpers stay defined above; these shadow the names from here on. */
+#define spu_frest spu_ap_frest
+#define spu_frsqest spu_ap_frsqest
+#define spu_fi spu_ap_fi
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+static inline float32x4_t spu_ap_ld(u128 a) { return vld1q_f32((const float*)a._u32); }
+static inline u128 spu_ap_st(float32x4_t v) { u128 r; vst1q_f32((float*)r._u32, v); return r; }
+static inline u128 spu_ap_fa(u128 a, u128 b) { return spu_ap_st(vaddq_f32(spu_ap_ld(a), spu_ap_ld(b))); }
+static inline u128 spu_ap_fs(u128 a, u128 b) { return spu_ap_st(vsubq_f32(spu_ap_ld(a), spu_ap_ld(b))); }
+static inline u128 spu_ap_fm(u128 a, u128 b) { return spu_ap_st(vmulq_f32(spu_ap_ld(a), spu_ap_ld(b))); }
+static inline u128 spu_ap_fma(u128 a, u128 b, u128 c)  { return spu_ap_st(vfmaq_f32(spu_ap_ld(c), spu_ap_ld(a), spu_ap_ld(b))); }
+static inline u128 spu_ap_fms(u128 a, u128 b, u128 c)  { return spu_ap_st(vfmaq_f32(vnegq_f32(spu_ap_ld(c)), spu_ap_ld(a), spu_ap_ld(b))); }
+static inline u128 spu_ap_fnms(u128 a, u128 b, u128 c) { return spu_ap_st(vfmsq_f32(spu_ap_ld(c), spu_ap_ld(a), spu_ap_ld(b))); }
+static inline float32x4_t spu_ap_zsel(float32x4_t x, float32x4_t v, uint32_t bits, int keep_sign) {
+    uint32x4_t d = vdupq_n_u32(bits);
+    if (keep_sign)
+        d = vorrq_u32(d, vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000u)));
+    return vbslq_f32(vceqzq_f32(x), vreinterpretq_f32_u32(d), v);
+}
+static inline u128 spu_ap_frest(u128 a) {
+    const float32x4_t x = spu_ap_ld(a);
+    return spu_ap_st(spu_ap_zsel(x, vdivq_f32(vdupq_n_f32(1.0f), x),
+                                 0x7F800000u | (spu_frest_fraction_lut[0] & 0x7FFFFFu), 1));
+}
+static inline u128 spu_ap_frsqest(u128 a) {
+    const float32x4_t x = spu_ap_ld(a);
+    const float32x4_t m = vabsq_f32(x);
+    return spu_ap_st(spu_ap_zsel(x, vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(m)),
+                                 0x7F800000u | (spu_frsqest_fraction_lut[0] & 0x7FFFFFu), 0));
+}
+static inline u128 spu_ap_fi(u128 a, u128 b) {
+    (void)a;
+    const uint32x4_t e = vld1q_u32(b._u32);
+    const uint32x4_t huge = vceqq_u32(vandq_u32(vshrq_n_u32(e, 23), vdupq_n_u32(0xFFu)), vdupq_n_u32(0xFFu));
+    u128 r; vst1q_u32(r._u32, vbicq_u32(e, vandq_u32(huge, vdupq_n_u32(0x3FFu))));
+    return r;
+}
 #define spu_frest spu_ap_frest
 #define spu_frsqest spu_ap_frsqest
 #define spu_fi spu_ap_fi
@@ -225,6 +277,21 @@ static inline u128 spu_hw_fm(u128 a, u128 b) { return spu_hw_st(_mm_mul_ps(spu_h
 static inline u128 spu_hw_fma(u128 a, u128 b, u128 c)  { return spu_hw_st(_mm_fmadd_ps(spu_hw_ld(a), spu_hw_ld(b), spu_hw_ld(c))); }
 static inline u128 spu_hw_fms(u128 a, u128 b, u128 c)  { return spu_hw_st(_mm_fmsub_ps(spu_hw_ld(a), spu_hw_ld(b), spu_hw_ld(c))); }
 static inline u128 spu_hw_fnms(u128 a, u128 b, u128 c) { return spu_hw_st(_mm_fnmadd_ps(spu_hw_ld(a), spu_hw_ld(b), spu_hw_ld(c))); }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+static inline float32x4_t spu_hw_ftz(float32x4_t v) {
+    return vbslq_f32(vceqzq_f32(v), vdupq_n_f32(0.0f), v);
+}
+static inline float32x4_t spu_hw_ld(u128 a) { return vld1q_f32((const float*)a._u32); }
+static inline u128 spu_hw_st(float32x4_t v) {
+    u128 r; vst1q_f32((float*)r._u32, spu_hw_ftz(v)); return r;
+}
+static inline u128 spu_hw_fa(u128 a, u128 b) { return spu_hw_st(vaddq_f32(spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fs(u128 a, u128 b) { return spu_hw_st(vsubq_f32(spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fm(u128 a, u128 b) { return spu_hw_st(vmulq_f32(spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fma(u128 a, u128 b, u128 c)  { return spu_hw_st(vfmaq_f32(spu_hw_ld(c), spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fms(u128 a, u128 b, u128 c)  { return spu_hw_st(vfmaq_f32(vnegq_f32(spu_hw_ld(c)), spu_hw_ld(a), spu_hw_ld(b))); }
+static inline u128 spu_hw_fnms(u128 a, u128 b, u128 c) { return spu_hw_st(vfmsq_f32(spu_hw_ld(c), spu_hw_ld(a), spu_hw_ld(b))); }
 #else
 /* No FMA: fall back to the exact helpers; the twin is then identical. */
 #define spu_hw_fa_raw spu_fa

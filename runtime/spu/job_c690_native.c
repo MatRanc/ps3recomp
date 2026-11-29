@@ -1,3 +1,7 @@
+#if !defined(__x86_64__) && !defined(__i386__) && !defined(_M_X64) && !defined(_M_IX86)
+#include "job_c690_native.h"
+void native_spu_func_00007C18(spu_context* ctx) { (void)ctx; }
+#else
 #if defined(_MSC_VER)
 /* clang-cl: the includes below take the non-MSVC branches, the ones Linux
  * takes. With _MSC_VER set, <immintrin.h> and spu_helpers.h pull in MSVC's
@@ -322,4 +326,5 @@ loc_exit_common:
 
 #if defined(__clang__)
 #pragma clang attribute pop
+#endif
 #endif

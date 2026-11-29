@@ -4968,11 +4968,22 @@ static int eng_is_display_offset(u32 location, u32 offset);
 
 /* ondemand / async at a sync point: arm every dirty target, queue copies of
  * the hot ones. Nothing here waits for the GPU. */
+static int eng_wcb_tiny_sync_on(void)
+{
+    static int s_tiny = -1;
+    if (s_tiny < 0) {
+        const char* e = getenv("PS3RECOMP_RSX_WCB_TINY_SYNC");
+        s_tiny = (!e || !*e || e[0] != '0') ? 1 : 0;
+    }
+    return s_tiny;
+}
+
 static void eng_wcb_sync_point(int mode)
 {
     eng_mt_sync();
     eng_wcb_module_up();
     const int prefetch = eng_wcb_prefetch_on() && g.be->readback_async && g.be->submit_async;
+    const int tiny_sync = eng_wcb_tiny_sync_on();
     u32 queued = 0;
     for (u32 i = 0; i < g.n_surfaces; i++) {
         eng_surface* s = &g.surfaces[i];
@@ -4981,6 +4992,18 @@ static void eng_wcb_sync_point(int mode)
         if (s->wcb_pending && !rsx_wcb_is_pending(i)) s->wcb_pending = 0;
         if (!s->handle || !s->guest_dirty) continue;
         if (eng_is_display_offset(s->location, s->offset)) continue;
+        /* Tiny render targets (<= 4x4, e.g. MLB 16's 1x1/2x2/4x4 ToneMapSample
+         * auto-exposure chain): always capture at the exact sync point so PPU
+         * reads never see a walker-position race (fixes 1 Hz exposure sway on
+         * both Vulkan and Metal). */
+        if (tiny_sync && s->w <= 4u && s->h <= 4u && !g.be->readback_async) {
+            if (s->wcb_pending) {
+                rsx_wcb_release(i);
+                s->wcb_pending = 0;
+            }
+            if (eng_surface_to_guest(i)) WCB_COUNT(sync_copies, 1);
+            continue;
+        }
         if (!s->wcb_pending) {
             const u32 bpp = eng_transfer_bpp(s->fmt);
             if (!bpp || s->pitch < s->w * bpp || !s->w || !s->h || !g.be->readback) continue;
@@ -4996,7 +5019,9 @@ static void eng_wcb_sync_point(int mode)
                 continue;
             }
         }
-        if ((mode == RSX_WCB_ASYNC || prefetch) && g.be->readback_async && eng_wcb_hot(s) &&
+        const int want_tiny = tiny_sync && s->w <= 4u && s->h <= 4u;
+        if ((((mode == RSX_WCB_ASYNC || prefetch) && eng_wcb_hot(s)) || want_tiny) &&
+            g.be->readback_async &&
             (!s->wcb_ticket || s->wcb_ticket_serial != s->color_serial)) {
             eng_wcb_drop_ticket(s);
             const u32 t = g.be->readback_async(g.be->user, s->handle, 0, 0, s->w, s->h);

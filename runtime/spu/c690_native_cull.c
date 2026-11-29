@@ -9,7 +9,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <xmmintrin.h>
+#define C690_FTZ_BITS 0x8040u
+#elif defined(__aarch64__)
+static inline unsigned _mm_getcsr(void) {
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return (unsigned)fpcr;
+}
+static inline void _mm_setcsr(unsigned v) {
+    uint64_t fpcr = (uint64_t)v;
+    __asm__ volatile("msr fpcr, %0" :: "r"(fpcr));
+}
+#define C690_FTZ_BITS (1u << 24)
+#else
+static inline unsigned _mm_getcsr(void) { return 0; }
+static inline void _mm_setcsr(unsigned v) { (void)v; }
+#define C690_FTZ_BITS 0u
+#endif
 #include <sys/stat.h>
 #include "ps3emu/posix_win32.h"
 
@@ -29,7 +47,7 @@
  * the lifted module's SPU float defines. The native stage replaces lifted code,
  * so it must use the same float path (SPU_FAST_FLOAT + -mfma in this build);
  * otherwise last-bit rounding differs from the lifted stage. */
-#ifndef SPU_FAST_FLOAT
+#if !defined(SPU_FAST_FLOAT) && defined(__FMA__) && !defined(__ARM_NEON)
 #define SPU_FAST_FLOAT 1
 #endif
 #ifndef SPU_LIFTED_FAST_LS
@@ -181,7 +199,7 @@ static void c690_native_run(spu_context* ctx, unsigned entry_mxcsr,
                             unsigned long long* calls, int live)
 {
     const unsigned cur = _mm_getcsr();
-    _mm_setcsr(entry_mxcsr | 0x8040u);   /* entry rounding | FTZ | DAZ */
+    _mm_setcsr(entry_mxcsr | C690_FTZ_BITS);   /* entry rounding | FTZ | DAZ */
     c690_native_stage(ctx);
     _mm_setcsr(cur);
     /* The flattened kernel keeps the final register file but, unlike the

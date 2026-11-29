@@ -19,8 +19,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__FMA__) && defined(__SSSE3__)
+#if (defined(__FMA__) && defined(__SSSE3__)) || (defined(__aarch64__) && defined(__ARM_NEON))
 
+#if defined(__FMA__) && defined(__SSSE3__)
 #include <immintrin.h>
 
 /* Same float path as the lifted module (see c690_native_cull.c). */
@@ -31,6 +32,13 @@
 #define SPU_LIFTED_FAST_LS 1
 #endif
 #include "spu_helpers.h"
+#else
+#include <arm_neon.h>
+#ifndef SPU_LIFTED_FAST_LS
+#define SPU_LIFTED_FAST_LS 1
+#endif
+#include "spu_helpers.h"
+#endif
 
 #if defined(__has_include)
 #  if __has_include("ps3_live_ctl.h")
@@ -41,6 +49,7 @@
 
 #define SOA_INL static inline __attribute__((always_inline))
 
+#if defined(__FMA__) && defined(__SSSE3__)
 SOA_INL __m128i soa_m(u128 a) { return _mm_loadu_si128((const __m128i*)a._u32); }
 SOA_INL u128 soa_u(__m128i v) { u128 r; _mm_storeu_si128((__m128i*)r._u32, v); return r; }
 SOA_INL u128 soa_bc(uint32_t w) { return soa_u(_mm_set1_epi32((int)w)); }
@@ -133,6 +142,94 @@ SOA_INL u128 ap_fi(u128 a, u128 b)
     const __m128i huge = _mm_cmpeq_epi32(_mm_and_si128(_mm_srli_epi32(e, 23), _mm_set1_epi32(0xFF)), _mm_set1_epi32(0xFF));
     return soa_u(_mm_andnot_si128(_mm_and_si128(huge, _mm_set1_epi32(0x3FF)), e));
 }
+#else /* __aarch64__ && __ARM_NEON */
+SOA_INL uint32x4_t soa_m(u128 a) { return vld1q_u32(a._u32); }
+SOA_INL u128 soa_u(uint32x4_t v) { u128 r; vst1q_u32(r._u32, v); return r; }
+SOA_INL u128 soa_bc(uint32_t w) { return soa_u(vdupq_n_u32(w)); }
+#define soa_sh(a, lane) soa_u(vdupq_laneq_u32(soa_m(a), (lane)))
+SOA_INL u128 soa_yzx(u128 a)
+{
+    u128 r;
+    r._u32[0] = a._u32[1]; r._u32[1] = a._u32[2];
+    r._u32[2] = a._u32[0]; r._u32[3] = a._u32[3];
+    return r;
+}
+SOA_INL u128 soa_zxy(u128 a)
+{
+    u128 r;
+    r._u32[0] = a._u32[2]; r._u32[1] = a._u32[0];
+    r._u32[2] = a._u32[1]; r._u32[3] = a._u32[3];
+    return r;
+}
+SOA_INL u128 soa_xor(u128 a, u128 b) { return soa_u(veorq_u32(soa_m(a), soa_m(b))); }
+SOA_INL u128 soa_sel(u128 a, u128 b, u128 m)
+{
+    const uint8x16_t mask = vcltzq_s8(vreinterpretq_s8_u32(soa_m(m)));
+    return soa_u(vreinterpretq_u32_u8(vbslq_u8(mask, vreinterpretq_u8_u32(soa_m(b)),
+                                               vreinterpretq_u8_u32(soa_m(a)))));
+}
+SOA_INL u128 soa_keep_w(u128 v, u128 q)
+{
+    return soa_u(vsetq_lane_u32(vgetq_lane_u32(soa_m(q), 3), soa_m(v), 3));
+}
+SOA_INL u128 soa_ld(const uint8_t* ls, uint32_t a)
+{
+    const uint8x16_t raw = vld1q_u8(ls + (a & (SPU_LS_MASK & ~0xFu)));
+    return soa_u(vreinterpretq_u32_u8(vrev32q_u8(raw)));
+}
+SOA_INL void soa_st(uint8_t* ls, uint32_t a, u128 v)
+{
+    const uint8x16_t sw = vrev32q_u8(vreinterpretq_u8_u32(soa_m(v)));
+    vst1q_u8(ls + (a & (SPU_LS_MASK & ~0xFu)), sw);
+}
+SOA_INL void soa_idx(const uint8_t* ls, uint32_t a, uint32_t ix[3])
+{
+    const uint8_t* p = ls + (a & (SPU_LS_MASK & ~7u));
+    ix[0] = (uint32_t)p[0] << 8 | p[1];
+    ix[1] = (uint32_t)p[2] << 8 | p[3];
+    ix[2] = (uint32_t)p[4] << 8 | p[5];
+}
+SOA_INL float32x4_t soa_ps(u128 a) { return vld1q_f32((const float*)a._u32); }
+SOA_INL u128 soa_fu(float32x4_t v) { u128 r; vst1q_f32((float*)r._u32, v); return r; }
+SOA_INL u128 soa_hw(float32x4_t v) { return soa_fu(vbslq_f32(vceqzq_f32(v), vdupq_n_f32(0.0f), v)); }
+SOA_INL u128 hw_fs(u128 a, u128 b) { return soa_hw(vsubq_f32(soa_ps(a), soa_ps(b))); }
+SOA_INL u128 hw_fm(u128 a, u128 b) { return soa_hw(vmulq_f32(soa_ps(a), soa_ps(b))); }
+SOA_INL u128 hw_fma(u128 a, u128 b, u128 c)  { return soa_hw(vfmaq_f32(soa_ps(c), soa_ps(a), soa_ps(b))); }
+SOA_INL u128 hw_fms(u128 a, u128 b, u128 c)  { return soa_hw(vfmaq_f32(vnegq_f32(soa_ps(c)), soa_ps(a), soa_ps(b))); }
+SOA_INL u128 hw_fnms(u128 a, u128 b, u128 c) { return soa_hw(vfmsq_f32(soa_ps(c), soa_ps(a), soa_ps(b))); }
+SOA_INL u128 ap_fs(u128 a, u128 b) { return soa_fu(vsubq_f32(soa_ps(a), soa_ps(b))); }
+SOA_INL u128 ap_fm(u128 a, u128 b) { return soa_fu(vmulq_f32(soa_ps(a), soa_ps(b))); }
+SOA_INL u128 ap_fma(u128 a, u128 b, u128 c)  { return soa_fu(vfmaq_f32(soa_ps(c), soa_ps(a), soa_ps(b))); }
+SOA_INL u128 ap_fms(u128 a, u128 b, u128 c)  { return soa_fu(vfmaq_f32(vnegq_f32(soa_ps(c)), soa_ps(a), soa_ps(b))); }
+SOA_INL u128 ap_fnms(u128 a, u128 b, u128 c) { return soa_fu(vfmsq_f32(soa_ps(c), soa_ps(a), soa_ps(b))); }
+SOA_INL float32x4_t ap_zsel(float32x4_t x, float32x4_t v, uint32_t bits, int keep_sign)
+{
+    uint32x4_t d = vdupq_n_u32(bits);
+    if (keep_sign)
+        d = vorrq_u32(d, vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000u)));
+    return vbslq_f32(vceqzq_f32(x), vreinterpretq_f32_u32(d), v);
+}
+SOA_INL u128 ap_frest(u128 a)
+{
+    const float32x4_t x = soa_ps(a);
+    return soa_fu(ap_zsel(x, vdivq_f32(vdupq_n_f32(1.0f), x),
+                          0x7F800000u | (spu_frest_fraction_lut[0] & 0x7FFFFFu), 1));
+}
+SOA_INL u128 ap_frsqest(u128 a)
+{
+    const float32x4_t x = soa_ps(a);
+    const float32x4_t m = vabsq_f32(x);
+    return soa_fu(ap_zsel(x, vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(m)),
+                          0x7F800000u | (spu_frsqest_fraction_lut[0] & 0x7FFFFFu), 0));
+}
+SOA_INL u128 ap_fi(u128 a, u128 b)
+{
+    (void)a;
+    const uint32x4_t e = soa_m(b);
+    const uint32x4_t huge = vceqq_u32(vandq_u32(vshrq_n_u32(e, 23), vdupq_n_u32(0xFFu)), vdupq_n_u32(0xFFu));
+    return soa_u(vbicq_u32(e, vandq_u32(huge, vdupq_n_u32(0x3FFu))));
+}
+#endif
 
 /* PS3RECOMP_C690_NO_SUBPIXEL_CULL: adjust Edge's 720p pixel-center sample-grid
  * reject inside 0xD080 while keeping frustum, near/far, backface, and
@@ -173,8 +270,10 @@ static int c690_no_subpixel_cull(void)
 #define CULL_IS_APPROX 0
 #define CULL_FCGT spu_fcgt
 #include "c690_soa_kernels.inc"
+#if defined(__FMA__) && defined(__SSSE3__)
 #include "c690_cull_kernels.inc"
 #include "c690_unpack_kernels.inc"
+#endif
 #undef K
 #undef FA
 #undef FS
@@ -197,8 +296,10 @@ static int c690_no_subpixel_cull(void)
 #define CULL_IS_APPROX 0
 #define CULL_FCGT soa_fcgt_daz
 #include "c690_soa_kernels.inc"
+#if defined(__FMA__) && defined(__SSSE3__)
 #include "c690_cull_kernels.inc"
 #include "c690_unpack_kernels.inc"
+#endif
 #undef K
 #undef FA
 #undef FS
@@ -227,8 +328,10 @@ static int c690_no_subpixel_cull(void)
 #define CULL_IS_APPROX 1
 #define CULL_FCGT soa_fcgt_daz
 #include "c690_soa_kernels.inc"
+#if defined(__FMA__) && defined(__SSSE3__)
 #include "c690_cull_kernels.inc"
 #include "c690_unpack_kernels.inc"
+#endif
 #include "c690_output_kernels.inc"
 
 #define C690_IMAGE_ID 6
@@ -345,6 +448,7 @@ static int soa_run(const spu_context* ctx, uint8_t* ls, uint32_t lsa, int varian
         if (((R(3) | R(4) | R(5)) & 0xFu) || (R(8) & 7u) || R(7) > R(6)) return 0;
         DISPATCH(tangents(ls, R(3), R(4), R(5), R(6), R(7), R(8), soa_sh(ctx->gpr[9], 0)));
         return 1;
+#if defined(__FMA__) && defined(__SSSE3__)
     case 0xD080u: {
         int ok = 0;
         switch (variant) {
@@ -364,6 +468,7 @@ static int soa_run(const spu_context* ctx, uint8_t* ls, uint32_t lsa, int varian
         }
         return ok > 0;
     }
+#endif
     case 0xF520u:
         return soa_rle_f520(ctx, ls);
     }
@@ -403,6 +508,7 @@ static int soa_out_run(spu_context* ctx, uint8_t* ls, uint32_t lsa, int variant,
         case 2: *exit_pc = soa_out_8160_v2(ctx, ls); return 1;
         }
     }
+#if defined(__FMA__) && defined(__SSSE3__)
     if (lsa == 0x6D68u) {
         int ok = 0;
         switch (variant) {
@@ -412,6 +518,7 @@ static int soa_out_run(spu_context* ctx, uint8_t* ls, uint32_t lsa, int variant,
         }
         if (ok) { *exit_pc = ctx->gpr[0]._u32[0]; return 1; }
     }
+#endif
     return 0;
 }
 

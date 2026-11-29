@@ -11,6 +11,8 @@
 #if !defined(RSX_NO_SIMD)
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 #endif
 
@@ -24,6 +26,8 @@
 #if !defined(RSX_NO_SIMD)
 #if defined(__SSE4_1__) || defined(__AVX2__)
 #define RSX_HAVE_SSE41 1
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#define RSX_HAVE_NEON 1
 #endif
 #endif
 
@@ -397,6 +401,9 @@ struct rsx_fetch_slot {
 #if defined(RSX_HAVE_SSE41)
     __m128i shuf;           /* byte swap, and zero for absent components     */
     __m128i fill;           /* 1.0 in w when there are fewer than 4          */
+#elif defined(RSX_HAVE_NEON)
+    uint8x16_t shuf;        /* byte swap, and zero for absent components     */
+    uint32x4_t fill;        /* 1.0 in w when there are fewer than 4          */
 #else
     u32 fill_n;             /* components to decode                          */
 #endif
@@ -558,6 +565,140 @@ static __m128i rsx_fetch_shuffle(u32 bytes, u32 n, int pack16)
     memcpy(&r, m, 16);
     return r;
 }
+#elif defined(RSX_HAVE_NEON)
+static inline uint8x16_t rsx_ld32_neon(const u8* p)
+{
+    u32 v;
+    memcpy(&v, p, 4);
+    return vreinterpretq_u8_u32(vsetq_lane_u32(v, vdupq_n_u32(0), 0));
+}
+
+static inline uint8x16_t rsx_ld64_neon(const u8* p)
+{
+    u64 v;
+    memcpy(&v, p, 8);
+    return vreinterpretq_u8_u64(vsetq_lane_u64(v, vdupq_n_u64(0), 0));
+}
+
+#define RSX_ALWAYS_INLINE inline __attribute__((always_inline))
+#define RSX_FETCH_LOOP_BEGIN                                                    \
+    const u8* const base = s->base;                                             \
+    const u32 first = s->first, lim = s->lim, fs = s->fstride;                  \
+    const uint8x16_t shuf = s->shuf;                                            \
+    const uint32x4_t fill = s->fill;                                            \
+    u32 ns = 0;                                                                 \
+    for (u32 i = 0; i < nb; i++, dst += ostride) {                              \
+        const u32 rel = elem[i] - first;                                        \
+        if (checked && __builtin_expect(rel > lim, 0)) { slow[ns++] = i; continue; } \
+        const u8* src = base + (size_t)rel * fs;
+#define RSX_FETCH_LOOP_END                                                      \
+    }                                                                           \
+    return ns;
+#define RSX_FETCH_LOOP_PAIR(name)                                               \
+static u32 name##_checked(const rsx_fetch_slot* s, const u32* elem, u32 nb,     \
+                          u8* dst, u32 ostride, u32* slow)                      \
+{ return name(s, elem, nb, dst, ostride, slow, 1); }                            \
+static u32 name##_all(const rsx_fetch_slot* s, const u32* elem, u32 nb,         \
+                      u8* dst, u32 ostride, u32* slow)                          \
+{ return name(s, elem, nb, dst, ostride, slow, 0); }
+
+static RSX_ALWAYS_INLINE u32 rsx_loop_f32(const rsx_fetch_slot* s, const u32* elem, u32 nb,
+                                          u8* dst, u32 ostride, u32* slow, const int checked)
+{
+    RSX_FETCH_LOOP_BEGIN
+        const uint8x16_t v = vld1q_u8(src);
+        const uint32x4_t out = vorrq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v, shuf)), fill);
+        vst1q_u8(dst, vreinterpretq_u8_u32(out));
+    RSX_FETCH_LOOP_END
+}
+RSX_FETCH_LOOP_PAIR(rsx_loop_f32)
+
+static inline uint32x4_t rsx_f16_bits_neon(uint32x4_t h)
+{
+    const uint32x4_t e = vandq_u32(h, vdupq_n_u32(0x7C00u));
+    const uint32x4_t rebias = vdupq_n_u32(112u << 23);
+    uint32x4_t v = vaddq_u32(vshlq_n_u32(vandq_u32(h, vdupq_n_u32(0x7FFFu)), 13), rebias);
+    v = vaddq_u32(v, vandq_u32(vceqq_u32(e, vdupq_n_u32(0x7C00u)), rebias));
+    v = vbicq_u32(v, vceqzq_u32(e));
+    return vorrq_u32(v, vshlq_n_u32(vandq_u32(h, vdupq_n_u32(0x8000u)), 16));
+}
+
+static RSX_ALWAYS_INLINE u32 rsx_loop_f16(const rsx_fetch_slot* s, const u32* elem, u32 nb,
+                                          u8* dst, u32 ostride, u32* slow, const int checked)
+{
+    RSX_FETCH_LOOP_BEGIN
+        const uint32x4_t h = vreinterpretq_u32_u8(vqtbl1q_u8(rsx_ld64_neon(src), shuf));
+        vst1q_u8(dst, vreinterpretq_u8_u32(vorrq_u32(rsx_f16_bits_neon(h), fill)));
+    RSX_FETCH_LOOP_END
+}
+RSX_FETCH_LOOP_PAIR(rsx_loop_f16)
+
+static inline float32x4_t rsx_div255_neon(float32x4_t x)
+{
+    return vaddq_f32(vmulq_f32(x, vdupq_n_f32(0x1p-8f)),
+                     vmulq_f32(x, vdupq_n_f32(0x1.010102p-16f)));
+}
+
+static inline float32x4_t rsx_div32767_neon(float32x4_t x)
+{
+    return vaddq_f32(vmulq_f32(x, vdupq_n_f32(0x1p-15f)),
+                     vmulq_f32(x, vdupq_n_f32(0x1.0002p-30f)));
+}
+
+static RSX_ALWAYS_INLINE u32 rsx_loop_unorm8(const rsx_fetch_slot* s, const u32* elem, u32 nb,
+                                             u8* dst, u32 ostride, u32* slow, const int checked)
+{
+    RSX_FETCH_LOOP_BEGIN
+        const float32x4_t f = rsx_div255_neon(vcvtq_f32_s32(vreinterpretq_s32_u8(vqtbl1q_u8(rsx_ld32_neon(src), shuf))));
+        vst1q_u8(dst, vreinterpretq_u8_u32(vorrq_u32(vreinterpretq_u32_f32(f), fill)));
+    RSX_FETCH_LOOP_END
+}
+RSX_FETCH_LOOP_PAIR(rsx_loop_unorm8)
+
+static RSX_ALWAYS_INLINE u32 rsx_loop_uint8(const rsx_fetch_slot* s, const u32* elem, u32 nb,
+                                            u8* dst, u32 ostride, u32* slow, const int checked)
+{
+    RSX_FETCH_LOOP_BEGIN
+        const float32x4_t f = vcvtq_f32_s32(vreinterpretq_s32_u8(vqtbl1q_u8(rsx_ld32_neon(src), shuf)));
+        vst1q_u8(dst, vreinterpretq_u8_u32(vorrq_u32(vreinterpretq_u32_f32(f), fill)));
+    RSX_FETCH_LOOP_END
+}
+RSX_FETCH_LOOP_PAIR(rsx_loop_uint8)
+
+static RSX_ALWAYS_INLINE u32 rsx_loop_snorm16(const rsx_fetch_slot* s, const u32* elem, u32 nb,
+                                              u8* dst, u32 ostride, u32* slow, const int checked)
+{
+    RSX_FETCH_LOOP_BEGIN
+        const int16x4_t h = vget_low_s16(vreinterpretq_s16_u8(vqtbl1q_u8(rsx_ld64_neon(src), shuf)));
+        const float32x4_t f = rsx_div32767_neon(vcvtq_f32_s32(vmovl_s16(h)));
+        vst1q_u8(dst, vreinterpretq_u8_u32(vorrq_u32(vreinterpretq_u32_f32(f), fill)));
+    RSX_FETCH_LOOP_END
+}
+RSX_FETCH_LOOP_PAIR(rsx_loop_snorm16)
+
+static RSX_ALWAYS_INLINE u32 rsx_loop_sint16(const rsx_fetch_slot* s, const u32* elem, u32 nb,
+                                             u8* dst, u32 ostride, u32* slow, const int checked)
+{
+    RSX_FETCH_LOOP_BEGIN
+        const int16x4_t h = vget_low_s16(vreinterpretq_s16_u8(vqtbl1q_u8(rsx_ld64_neon(src), shuf)));
+        const float32x4_t f = vcvtq_f32_s32(vmovl_s16(h));
+        vst1q_u8(dst, vreinterpretq_u8_u32(vorrq_u32(vreinterpretq_u32_f32(f), fill)));
+    RSX_FETCH_LOOP_END
+}
+RSX_FETCH_LOOP_PAIR(rsx_loop_sint16)
+#undef RSX_FETCH_LOOP_BEGIN
+#undef RSX_FETCH_LOOP_END
+#undef RSX_FETCH_LOOP_PAIR
+
+static uint8x16_t rsx_fetch_shuffle_neon(u32 bytes, u32 n, int pack16)
+{
+    u8 m[16];
+    memset(m, 0xFF, sizeof m);
+    for (u32 c = 0; c < n; c++)
+        for (u32 b = 0; b < bytes; b++)
+            m[(pack16 ? c * 2u : c * 4u) + b] = (u8)(c * bytes + bytes - 1u - b);
+    return vld1q_u8(m);
+}
 #else
 /* Without SSE4.1 the loops are the scalar conversions, one per format. */
 #define RSX_FETCH_LOOP_SCALAR(name, decode_expr)                                \
@@ -646,6 +787,14 @@ static void rsx_fetch_slot_init(const rsx_vertex_fetch_plan* plan, u32 slot,
 #if defined(RSX_HAVE_SSE41)
     s->shuf = rsx_fetch_shuffle(bytes, n, pack16);
     s->fill = n < 4 ? _mm_setr_epi32(0, 0, 0, 0x3F800000) : _mm_setzero_si128();
+#elif defined(RSX_HAVE_NEON)
+    s->shuf = rsx_fetch_shuffle_neon(bytes, n, pack16);
+    if (n < 4) {
+        const u32 f[4] = { 0, 0, 0, 0x3F800000u };
+        s->fill = vld1q_u32(f);
+    } else {
+        s->fill = vdupq_n_u32(0);
+    }
 #else
     (void)bytes; (void)pack16;
     s->fill_n = n;

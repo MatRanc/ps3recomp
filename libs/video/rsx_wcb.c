@@ -897,8 +897,7 @@ int rsx_wcb_attr_take_wait(uint32_t cookie, uint64_t* ns, uint32_t* n)
  * for a copy and a texture's source at the same time, and the two must agree
  * on which protection it has.
  */
-#define TD_PAGE_SIZE_4K 4096u
-#define TD_NPAGES   (1u << 20)                  /* 4 GB / 4K */
+#define TD_GUEST_LIMIT ((uint64_t)1ull << 32)   /* 4 GB guest address space */
 #define TD_TEX_PROT 0x01u                       /* page is PROT_READ for us */
 #define TD_WCB_PROT 0x02u                       /* page is PROT_NONE for WCB */
 #define TD_WAS_PROT 0x04u                       /* we have protected it before */
@@ -914,8 +913,10 @@ typedef struct {
 static struct {
     volatile int on;
     unsigned long long seq;                     /* monotonic write sequence */
-    uint64_t* page_seq;                         /* TD_NPAGES, newest write */
-    uint16_t* page_cov;                         /* texture entries covering   */
+    uint32_t  page_shift;                       /* 12 (4 KB) or 14 (16 KB)  */
+    uint32_t  npages;                           /* 4 GB >> page_shift       */
+    uint64_t* page_seq;                         /* npages, newest write     */
+    uint16_t* page_cov;                         /* texture entries covering */
     uint8_t*  page_flags;
     uint64_t  writes, protect_calls, fault_opens, serial;
     td_range  ranges[TD_RANGE_MAX];
@@ -926,14 +927,15 @@ static struct {
 
 static int td_supported(void)
 {
-    if (wcb_page_size() != TD_PAGE_SIZE_4K) return 0;
-    return ((uintptr_t)vm_base & (TD_PAGE_SIZE_4K - 1u)) == 0;
+    const uintptr_t pg = wcb_page_size();
+    if (pg < 4096u || pg > 65536u || (pg & (pg - 1u)) != 0) return 0;
+    return ((uintptr_t)vm_base & (pg - 1u)) == 0;
 }
 
 static uint32_t td_index(uintptr_t host_off)
 {
-    const uint32_t i = (uint32_t)(host_off >> 12);
-    return i < TD_NPAGES ? i : TD_NPAGES;
+    const uint32_t i = (uint32_t)(host_off >> s_td.page_shift);
+    return i < s_td.npages ? i : s_td.npages;
 }
 
 /* Open a run [lo,hi) of guest pages at `prot` (1 = read-only, 2 = read/write)
@@ -943,7 +945,7 @@ static void td_open_run_locked(uintptr_t lo, uintptr_t hi, int prot)
     wcb_set_access_prot(lo, hi, prot);
     const uint32_t a = td_index(lo - (uintptr_t)vm_base);
     const uint32_t b = td_index(hi - (uintptr_t)vm_base);
-    for (uint32_t i = a; i < b && i < TD_NPAGES; i++) {
+    for (uint32_t i = a; i < b && i < s_td.npages; i++) {
         s_td.page_flags[i] &= (uint8_t)~TD_WCB_PROT;
         if (prot == 1) s_td.page_flags[i] |= TD_TEX_PROT | TD_WAS_PROT;
         else           s_td.page_flags[i] &= (uint8_t)~TD_TEX_PROT;
@@ -955,7 +957,7 @@ static void td_forget_prot_locked(uintptr_t lo, uintptr_t hi)
     if (!s_td.on || !s_td.page_flags) return;
     const uint32_t a = td_index(lo - (uintptr_t)vm_base);
     const uint32_t b = td_index(hi - (uintptr_t)vm_base);
-    for (uint32_t i = a; i < b && i < TD_NPAGES; i++)
+    for (uint32_t i = a; i < b && i < s_td.npages; i++)
         s_td.page_flags[i] = (uint8_t)((s_td.page_flags[i] & (uint8_t)~TD_TEX_PROT) | TD_WCB_PROT);
     __atomic_add_fetch(&s_td.serial, 1, __ATOMIC_RELAXED);
 }
@@ -964,7 +966,7 @@ static int td_page_wants_ro(uintptr_t page)
 {
     if (!s_td.on || !s_td.page_cov) return 0;
     const uint32_t i = td_index(page - (uintptr_t)vm_base);
-    return i < TD_NPAGES && s_td.page_cov[i] != 0;
+    return i < s_td.npages && s_td.page_cov[i] != 0;
 }
 
 static void td_open_note_locked(uintptr_t lo, uintptr_t hi, int ro)
@@ -972,7 +974,7 @@ static void td_open_note_locked(uintptr_t lo, uintptr_t hi, int ro)
     if (!s_td.on || !s_td.page_flags) return;
     const uint32_t a = td_index(lo - (uintptr_t)vm_base);
     const uint32_t b = td_index(hi - (uintptr_t)vm_base);
-    for (uint32_t i = a; i < b && i < TD_NPAGES; i++) {
+    for (uint32_t i = a; i < b && i < s_td.npages; i++) {
         s_td.page_flags[i] &= (uint8_t)~TD_WCB_PROT;
         if (ro) s_td.page_flags[i] |= TD_TEX_PROT | TD_WAS_PROT;
         else    s_td.page_flags[i] &= (uint8_t)~TD_TEX_PROT;
@@ -996,12 +998,14 @@ static void td_note_write_locked(uint32_t ea, uint32_t len)
 {
     if (!s_td.on || !s_td.page_seq) return;
     if (!len) len = 1;
+    const uint32_t sh = s_td.page_shift;
+    const uint32_t np = s_td.npages;
     const uint64_t seq = __atomic_add_fetch(&s_td.seq, 1, __ATOMIC_RELAXED);
     uint64_t end = (uint64_t)ea + len;
-    if (end > ((uint64_t)TD_NPAGES << 12)) end = (uint64_t)TD_NPAGES << 12;
+    if (end > TD_GUEST_LIMIT) end = TD_GUEST_LIMIT;
     if ((uint64_t)ea >= end) return;
-    const uint32_t p0 = ea >> 12, p1 = (uint32_t)((end - 1) >> 12);
-    for (uint32_t i = p0; i <= p1 && i < TD_NPAGES; i++)
+    const uint32_t p0 = ea >> sh, p1 = (uint32_t)((end - 1) >> sh);
+    for (uint32_t i = p0; i <= p1 && i < np; i++)
         s_td.page_seq[i] = seq;
     s_td.writes++;
 
@@ -1020,17 +1024,17 @@ static void td_note_write_locked(uint32_t ea, uint32_t len)
 
     /* Open runs of pages we had write-protected. */
     uintptr_t run = 0;
-    for (uint32_t i = p0; i <= p1 && i < TD_NPAGES; i++) {
+    for (uint32_t i = p0; i <= p1 && i < np; i++) {
         const int prot = (s_td.page_flags[i] & TD_TEX_PROT) != 0;
-        if (prot && !run) run = (uintptr_t)vm_base + ((uintptr_t)i << 12);
+        if (prot && !run) run = (uintptr_t)vm_base + ((uintptr_t)i << sh);
         if (!prot && run) {
-            td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)i << 12), 2);
+            td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)i << sh), 2);
             __atomic_add_fetch(&s_td.serial, 1, __ATOMIC_RELAXED);
             run = 0;
         }
     }
     if (run) {
-        td_open_run_locked(run, (uintptr_t)vm_base + (((uintptr_t)p1 + 1) << 12), 2);
+        td_open_run_locked(run, (uintptr_t)vm_base + (((uintptr_t)p1 + 1) << sh), 2);
         __atomic_add_fetch(&s_td.serial, 1, __ATOMIC_RELAXED);
     }
 }
@@ -1040,23 +1044,25 @@ static void td_note_write_locked(uint32_t ea, uint32_t len)
 static void td_protect_locked(uint32_t ea, uint32_t span)
 {
     if (!s_td.on || !s_td.page_seq || !span) return;
+    const uint32_t sh = s_td.page_shift;
+    const uint32_t np = s_td.npages;
     uint64_t end = (uint64_t)ea + span;
-    if (end > ((uint64_t)TD_NPAGES << 12)) end = (uint64_t)TD_NPAGES << 12;
+    if (end > TD_GUEST_LIMIT) end = TD_GUEST_LIMIT;
     if ((uint64_t)ea >= end) return;
-    const uint32_t p0 = ea >> 12, p1 = (uint32_t)((end - 1) >> 12);
+    const uint32_t p0 = ea >> sh, p1 = (uint32_t)((end - 1) >> sh);
     uintptr_t run = 0;
-    for (uint32_t i = p0; i <= p1 && i < TD_NPAGES; i++) {
+    for (uint32_t i = p0; i <= p1 && i < np; i++) {
         const int want = s_td.page_cov[i] != 0 &&
                          !(s_td.page_flags[i] & (TD_TEX_PROT | TD_WCB_PROT));
-        if (want && !run) run = (uintptr_t)vm_base + ((uintptr_t)i << 12);
+        if (want && !run) run = (uintptr_t)vm_base + ((uintptr_t)i << sh);
         if (!want && run) {
-            td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)i << 12), 1);
+            td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)i << sh), 1);
             s_td.protect_calls++;
             run = 0;
         }
     }
     if (run) {
-        td_open_run_locked(run, (uintptr_t)vm_base + (((uintptr_t)p1 + 1) << 12), 1);
+        td_open_run_locked(run, (uintptr_t)vm_base + (((uintptr_t)p1 + 1) << sh), 1);
         s_td.protect_calls++;
     }
 }
@@ -1068,20 +1074,22 @@ int rsx_texdirty_set_enabled(int on)
     if (!on) {
         wcb_lock();
         if (s_td.on) {
+            const uint32_t sh = s_td.page_shift;
+            const uint32_t np = s_td.npages;
             /* Open everything still read-only. */
             uintptr_t run = 0;
-            for (uint32_t i = 0; i < TD_NPAGES; i++) {
+            for (uint32_t i = 0; i < np; i++) {
                 const int prot = s_td.page_flags && (s_td.page_flags[i] & TD_TEX_PROT);
-                if (prot && !run) run = (uintptr_t)vm_base + ((uintptr_t)i << 12);
+                if (prot && !run) run = (uintptr_t)vm_base + ((uintptr_t)i << sh);
                 if (!prot && run) {
-                    td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)i << 12), 2);
+                    td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)i << sh), 2);
                     run = 0;
                 }
             }
-            if (run) td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)TD_NPAGES << 12), 2);
-            if (s_td.page_cov) memset(s_td.page_cov, 0, TD_NPAGES * sizeof(uint16_t));
-            if (s_td.page_flags) memset(s_td.page_flags, 0, TD_NPAGES);
-            if (s_td.page_seq) memset(s_td.page_seq, 0, TD_NPAGES * sizeof(uint64_t));
+            if (run) td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)np << sh), 2);
+            if (s_td.page_cov) memset(s_td.page_cov, 0, np * sizeof(uint16_t));
+            if (s_td.page_flags) memset(s_td.page_flags, 0, np);
+            if (s_td.page_seq) memset(s_td.page_seq, 0, np * sizeof(uint64_t));
             td_ranges_reset_locked();
         }
         s_td.on = 0;
@@ -1091,11 +1099,17 @@ int rsx_texdirty_set_enabled(int on)
     }
     if (s_td.on) return 0;
     if (!td_supported()) return -1;
+    const uintptr_t pg = wcb_page_size();
+    uint32_t sh = 12u;
+    while (((uintptr_t)1u << sh) < pg) sh++;
+    const uint32_t np = (uint32_t)(1ull << (32u - sh));
     wcb_lock();
+    s_td.page_shift = sh;
+    s_td.npages = np;
     if (!s_td.page_seq) {
-        s_td.page_seq = (uint64_t*)calloc(TD_NPAGES, sizeof(uint64_t));
-        s_td.page_cov = (uint16_t*)calloc(TD_NPAGES, sizeof(uint16_t));
-        s_td.page_flags = (uint8_t*)calloc(TD_NPAGES, 1);
+        s_td.page_seq = (uint64_t*)calloc(np, sizeof(uint64_t));
+        s_td.page_cov = (uint16_t*)calloc(np, sizeof(uint16_t));
+        s_td.page_flags = (uint8_t*)calloc(np, 1);
         if (!s_td.page_seq || !s_td.page_cov || !s_td.page_flags) {
             free(s_td.page_seq); free(s_td.page_cov); free(s_td.page_flags);
             s_td.page_seq = NULL; s_td.page_cov = NULL; s_td.page_flags = NULL;
@@ -1103,9 +1117,9 @@ int rsx_texdirty_set_enabled(int on)
             return -1;
         }
     } else {
-        memset(s_td.page_seq, 0, TD_NPAGES * sizeof(uint64_t));
-        memset(s_td.page_cov, 0, TD_NPAGES * sizeof(uint16_t));
-        memset(s_td.page_flags, 0, TD_NPAGES);
+        memset(s_td.page_seq, 0, np * sizeof(uint64_t));
+        memset(s_td.page_cov, 0, np * sizeof(uint16_t));
+        memset(s_td.page_flags, 0, np);
     }
     __atomic_store_n(&s_td.seq, 1, __ATOMIC_RELAXED);
     s_td.writes = s_td.protect_calls = s_td.fault_opens = 0;
@@ -1138,12 +1152,14 @@ uint64_t rsx_texdirty_serial(void)
 void rsx_texdirty_cover(uint32_t ea, uint32_t span)
 {
     if (!s_td.on || !span) return;
+    const uint32_t sh = s_td.page_shift;
+    const uint32_t np = s_td.npages;
     uint64_t end = (uint64_t)ea + span;
-    if (end > ((uint64_t)TD_NPAGES << 12)) end = (uint64_t)TD_NPAGES << 12;
+    if (end > TD_GUEST_LIMIT) end = TD_GUEST_LIMIT;
     if ((uint64_t)ea >= end) return;
-    const uint32_t p0 = ea >> 12, p1 = (uint32_t)((end - 1) >> 12);
+    const uint32_t p0 = ea >> sh, p1 = (uint32_t)((end - 1) >> sh);
     wcb_lock();
-    for (uint32_t i = p0; i <= p1 && i < TD_NPAGES; i++)
+    for (uint32_t i = p0; i <= p1 && i < np; i++)
         if (s_td.page_cov[i] != 0xFFFFu) s_td.page_cov[i]++;
     td_protect_locked(ea, span);
     wcb_unlock();
@@ -1152,38 +1168,42 @@ void rsx_texdirty_cover(uint32_t ea, uint32_t span)
 void rsx_texdirty_uncover(uint32_t ea, uint32_t span)
 {
     if (!s_td.on || !span) return;
+    const uint32_t sh = s_td.page_shift;
+    const uint32_t np = s_td.npages;
     uint64_t end = (uint64_t)ea + span;
-    if (end > ((uint64_t)TD_NPAGES << 12)) end = (uint64_t)TD_NPAGES << 12;
+    if (end > TD_GUEST_LIMIT) end = TD_GUEST_LIMIT;
     if ((uint64_t)ea >= end) return;
-    const uint32_t p0 = ea >> 12, p1 = (uint32_t)((end - 1) >> 12);
+    const uint32_t p0 = ea >> sh, p1 = (uint32_t)((end - 1) >> sh);
     wcb_lock();
-    for (uint32_t i = p0; i <= p1 && i < TD_NPAGES; i++)
+    for (uint32_t i = p0; i <= p1 && i < np; i++)
         if (s_td.page_cov[i]) s_td.page_cov[i]--;
     td_protect_locked(ea, span);       /* leaves uncovered pages alone */
     /* Open runs that no texture covers any more. */
     uintptr_t run = 0;
-    for (uint32_t i = p0; i <= p1 && i < TD_NPAGES; i++) {
+    for (uint32_t i = p0; i <= p1 && i < np; i++) {
         const int open = s_td.page_cov[i] == 0 && (s_td.page_flags[i] & TD_TEX_PROT);
-        if (open && !run) run = (uintptr_t)vm_base + ((uintptr_t)i << 12);
+        if (open && !run) run = (uintptr_t)vm_base + ((uintptr_t)i << sh);
         if (!open && run) {
-            td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)i << 12), 2);
+            td_open_run_locked(run, (uintptr_t)vm_base + ((uintptr_t)i << sh), 2);
             run = 0;
         }
     }
-    if (run) td_open_run_locked(run, (uintptr_t)vm_base + (((uintptr_t)p1 + 1) << 12), 2);
+    if (run) td_open_run_locked(run, (uintptr_t)vm_base + (((uintptr_t)p1 + 1) << sh), 2);
     wcb_unlock();
 }
 
 uint64_t rsx_texdirty_max_seq(uint32_t ea, uint32_t span)
 {
     if (!s_td.on || !span) return 0;
+    const uint32_t sh = s_td.page_shift;
+    const uint32_t np = s_td.npages;
     uint64_t end = (uint64_t)ea + span;
-    if (end > ((uint64_t)TD_NPAGES << 12)) end = (uint64_t)TD_NPAGES << 12;
+    if (end > TD_GUEST_LIMIT) end = TD_GUEST_LIMIT;
     if ((uint64_t)ea >= end) return UINT64_MAX;
-    const uint32_t p0 = ea >> 12, p1 = (uint32_t)((end - 1) >> 12);
+    const uint32_t p0 = ea >> sh, p1 = (uint32_t)((end - 1) >> sh);
     uint64_t m = 0;
     wcb_lock();
-    for (uint32_t i = p0; i <= p1 && i < TD_NPAGES; i++)
+    for (uint32_t i = p0; i <= p1 && i < np; i++)
         if (s_td.page_seq[i] > m) m = s_td.page_seq[i];
     wcb_unlock();
     return m;
@@ -1213,7 +1233,7 @@ static int td_range_find_locked(uint32_t ea, uint32_t span)
 int rsx_texdirty_track_range(uint32_t ea, uint32_t span, uint64_t* gen)
 {
     if (!s_td.on || !span) return -1;
-    if ((uint64_t)ea + span > ((uint64_t)TD_NPAGES << 12)) return -1;
+    if ((uint64_t)ea + span > TD_GUEST_LIMIT) return -1;
 
     wcb_lock();
     int idx = td_range_find_locked(ea, span);
@@ -1289,7 +1309,7 @@ void rsx_texdirty_note_write_host(const void* host, size_t len)
 {
     if (!s_td.on || !host || !len) return;
     const uintptr_t off = (uintptr_t)host - (uintptr_t)vm_base;
-    if (off >= ((uintptr_t)TD_NPAGES << 12)) return;
+    if (off >= TD_GUEST_LIMIT) return;
     rsx_texdirty_note_write((uint32_t)off, (uint32_t)len);
 }
 
@@ -1297,13 +1317,14 @@ int rsx_texdirty_on_fault(uintptr_t addr)
 {
     if (!s_td.on || !s_td.page_flags) return 0;
     const uintptr_t off = addr - (uintptr_t)vm_base;
-    if (off >= ((uintptr_t)TD_NPAGES << 12)) return 0;
-    const uint32_t i = (uint32_t)(off >> 12);
+    if (off >= TD_GUEST_LIMIT) return 0;
+    const uint32_t sh = s_td.page_shift;
+    const uint32_t i = (uint32_t)(off >> sh);
     int ours = 0;
     wcb_lock();
     ours = (s_td.page_flags[i] & TD_TEX_PROT) != 0;
     if (ours) {
-        td_note_write_locked((uint32_t)(i << 12), 1);
+        td_note_write_locked((uint32_t)(i << sh), 1);
         s_td.fault_opens++;
     }
     wcb_unlock();
@@ -1320,8 +1341,8 @@ static int td_late_fault(uintptr_t addr)
 {
     if (!s_td.on || !s_td.page_flags) return 0;
     const uintptr_t off = addr - (uintptr_t)vm_base;
-    if (off >= ((uintptr_t)TD_NPAGES << 12)) return 0;
-    if (!(s_td.page_flags[off >> 12] & TD_WAS_PROT)) return 0;
+    if (off >= TD_GUEST_LIMIT) return 0;
+    if (!(s_td.page_flags[off >> s_td.page_shift] & TD_WAS_PROT)) return 0;
     static WCB_TLS uintptr_t last_addr;
     static WCB_TLS unsigned  last_count;
     if (addr == last_addr) { if (++last_count > 1000u) return 0; }

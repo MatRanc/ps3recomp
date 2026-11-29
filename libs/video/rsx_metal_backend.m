@@ -74,6 +74,7 @@
 #include "rsx_shader_msl.h"
 #include "rsx_texture_layout.h"
 #include "../../include/ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: encode / GPU wait / readback spans */
+#include "rsx_hud.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3561,11 +3562,181 @@ static void eng_bind_targets(void* user, const u32* surfaces, u32 count,
 static void eng_bind_pipeline(void* user, u32 pipeline)
 { (void)user; s_eng_pending.pipeline = pipeline; }
 
+#define MTL_CUBE_RT_CACHE 64u
+typedef struct {
+    int used;
+    u32 location, offset;
+    rsx_be_cube_face face[6];
+    u64 serials[6];
+    rsx_be_format fmt;
+    u32 w, h, remap, rsx_fmt;
+    u32 handle;
+    unsigned long long tick;
+} MtlCubeRt;
+static MtlCubeRt s_mtl_cube_rt[MTL_CUBE_RT_CACHE];
+static unsigned long long s_mtl_cube_tick;
+
+static int mtl_cube_rt_copy(u32 handle, const rsx_be_cube_face faces[6], u32 w, u32 h)
+{
+    id<MTLTexture> dst = eng_obj(handle);
+    if (!dst || !s_queue) return -1;
+    for (u32 f = 0; f < 6; f++) {
+        id<MTLTexture> src = eng_obj(faces[f].handle);
+        if (!src || faces[f].x + w > [src width] || faces[f].y + h > [src height])
+            return -1;
+    }
+    if (s_eng_rec_count) eng_encode_and_commit(nil);
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [s_queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!cb || !blit) return -1;
+        for (u32 f = 0; f < 6; f++) {
+            id<MTLTexture> src = eng_obj(faces[f].handle);
+            [blit copyFromTexture:src
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(faces[f].x, faces[f].y, 0)
+                       sourceSize:MTLSizeMake(w, h, 1)
+                        toTexture:dst
+                 destinationSlice:f
+                 destinationLevel:0
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        return ([cb status] == MTLCommandBufferStatusCompleted && ![cb error]) ? 0 : -1;
+    }
+}
+
+static u32 eng_cube_target_view(void* user, u32 location, u32 offset,
+                                const rsx_be_cube_face faces[6],
+                                const u64 serials[6],
+                                rsx_be_format fmt, u32 w, u32 h,
+                                u32 remap, u32 rsx_fmt)
+{
+    (void)user;
+    if (!w || w != h) return 0;
+    MtlCubeRt* e = NULL;
+    int spare = -1;
+    for (u32 i = 0; i < MTL_CUBE_RT_CACHE; i++) {
+        MtlCubeRt* c = &s_mtl_cube_rt[i];
+        if (!c->used) { if (spare < 0) spare = (int)i; continue; }
+        if (c->w == w && c->h == h && c->fmt == fmt && c->remap == remap &&
+            c->rsx_fmt == rsx_fmt && c->location == location &&
+            c->offset == offset && !memcmp(c->face, faces, sizeof c->face)) {
+            e = c; break;
+        }
+    }
+    if (!e) {
+        if (spare < 0) {
+            unsigned long long oldest = (unsigned long long)-1;
+            for (u32 i = 0; i < MTL_CUBE_RT_CACHE; i++)
+                if (s_mtl_cube_rt[i].tick < oldest) { oldest = s_mtl_cube_rt[i].tick; spare = (int)i; }
+            if (s_eng_rec_count) eng_encode_and_commit(nil);
+            eng_obj_release(NULL, s_mtl_cube_rt[spare].handle);
+            memset(&s_mtl_cube_rt[spare], 0, sizeof s_mtl_cube_rt[spare]);
+        }
+        e = &s_mtl_cube_rt[spare];
+        memcpy(e->face, faces, sizeof e->face);
+        memcpy(e->serials, serials, sizeof e->serials);
+        e->fmt = fmt; e->w = w; e->h = h; e->remap = remap; e->rsx_fmt = rsx_fmt;
+        e->location = location; e->offset = offset;
+        e->handle = eng_texture_create(NULL, fmt, w, h, 1, 6, remap, rsx_fmt);
+        if (!e->handle) { memset(e, 0, sizeof *e); return 0; }
+        e->used = 1;
+        if (mtl_cube_rt_copy(e->handle, faces, w, h)) {
+            eng_obj_release(NULL, e->handle);
+            memset(e, 0, sizeof *e);
+            return 0;
+        }
+    } else if (memcmp(e->serials, serials, sizeof e->serials)) {
+        if (mtl_cube_rt_copy(e->handle, faces, w, h)) return 0;
+        memcpy(e->serials, serials, sizeof e->serials);
+    }
+    e->tick = ++s_mtl_cube_tick;
+    return e->handle;
+}
+
+static u32 eng_cube_target_last(void* user, u32 location, u32 offset,
+                                rsx_be_format fmt, u32 w, u32 h,
+                                u32 remap, u32 rsx_fmt)
+{
+    (void)user;
+    MtlCubeRt* best = NULL;
+    for (u32 i = 0; i < MTL_CUBE_RT_CACHE; i++) {
+        MtlCubeRt* c = &s_mtl_cube_rt[i];
+        if (!c->used) continue;
+        if (c->location == location && c->offset == offset &&
+            c->fmt == fmt && c->w == w && c->h == h &&
+            c->remap == remap && c->rsx_fmt == rsx_fmt) {
+            if (!best || c->tick > best->tick) best = c;
+        }
+    }
+    return best ? best->handle : 0;
+}
+
+static u32 eng_depth_constant(void* user, float value)
+{
+    (void)user;
+    if (!s_dev) return 0;
+    u32 bits = 0;
+    memcpy(&bits, &value, sizeof bits);
+    static struct { u32 bits; u32 handle; } s_dc[8];
+    static u32 s_dc_n = 0;
+    for (u32 i = 0; i < s_dc_n; i++)
+        if (s_dc[i].bits == bits && eng_obj(s_dc[i].handle))
+            return s_dc[i].handle;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                     width:1
+                                    height:1
+                                 mipmapped:NO];
+    td.storageMode = MTLStorageModeShared;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [s_dev newTextureWithDescriptor:td];
+    if (!t) return 0;
+    [t replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+         mipmapLevel:0
+           withBytes:&value
+         bytesPerRow:sizeof(float)];
+    u32 h = eng_obj_add(t);
+    if (h && s_dc_n < 8) {
+        s_dc[s_dc_n].bits = bits;
+        s_dc[s_dc_n].handle = h;
+        s_dc_n++;
+    }
+    return h;
+}
+
 static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
     if (!eng_stage_copy(data, bytes, &s_eng_pending.vs_cb_off)) bytes = 0;
     s_eng_pending.vs_cb_bytes = bytes;
+}
+
+static void eng_bind_vs_constants_range(void* user, const void* rows, u32 first, u32 count,
+                                        const void* tail, u32 tail_bytes, u32 total_bytes)
+{
+    (void)user;
+    if (!total_bytes) { s_eng_pending.vs_cb_off = 0; s_eng_pending.vs_cb_bytes = 0; return; }
+    u32 off = 0;
+    if (!eng_stage_reserve(total_bytes, &off)) { s_eng_pending.vs_cb_bytes = 0; return; }
+    u8* dst = s_eng_stage + off;
+    if (rows && count) {
+        const u32 r_off = first * 16u;
+        const u32 r_len = count * 16u;
+        if (r_off + r_len <= total_bytes)
+            memcpy(dst + r_off, (const u8*)rows + r_off, r_len);
+    }
+    if (tail && tail_bytes) {
+        const u32 t_off = 512u * 16u;
+        if (t_off + tail_bytes <= total_bytes)
+            memcpy(dst + t_off, tail, tail_bytes);
+    }
+    s_eng_pending.vs_cb_off = off;
+    s_eng_pending.vs_cb_bytes = total_bytes;
 }
 
 static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
@@ -3647,6 +3818,33 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
     r->vertex_count = vertex_count;
     r->ib_off       = ib_off;
     r->index_count  = indices ? index_count : 0;
+}
+
+static int eng_draw_fill(void* user, rsx_topology topology,
+                         int (*fill)(void* ctx, void* dst), void* ctx,
+                         u32 vertex_count, u32 stride, const u32* indices,
+                         u32 index_count)
+{
+    (void)user;
+    if (!vertex_count || !stride || !fill) return 1;
+    if (s_eng_rec_count >= ENG_MAX_RECORDS) { s_eng_dropped++; return 1; }
+    u32 vb_off = 0, ib_off = 0;
+    if (!eng_stage_reserve(vertex_count * stride, &vb_off)) return 0;
+    if (!fill(ctx, s_eng_stage + vb_off)) return 1;
+    if (indices && index_count &&
+        !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off))
+        return 1;
+
+    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
+    *r = s_eng_pending;
+    r->kind         = ENG_REC_DRAW;
+    r->topology     = topo_to_metal(topology);
+    r->vb_off       = vb_off;
+    r->stride       = stride;
+    r->vertex_count = vertex_count;
+    r->ib_off       = ib_off;
+    r->index_count  = indices ? index_count : 0;
+    return 1;
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
@@ -4248,6 +4446,79 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
  * in-flight semaphore instead, the same bound the vtable path uses, because
  * waiting on every frame is the one pattern where a driver cannot hide its
  * encoding work. */
+static rsx_hud_state s_mtl_hud;
+static id<MTLTexture> s_mtl_hud_tex;
+static u32 s_mtl_hud_buf[RSX_HUD_W * RSX_HUD_H];
+static u64 s_mtl_hud_fps_win_us;
+static u32 s_mtl_hud_fps_frames;
+
+static u64 mtl_hud_now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000ull + (u64)(ts.tv_nsec / 1000);
+}
+
+static void eng_blit_hud(id<MTLCommandBuffer> cb, id<MTLTexture> dst)
+{
+    if (!rsx_hud_env_enabled() || !cb || !dst) return;
+    if ([dst width] < RSX_HUD_W + RSX_HUD_MARGIN_X ||
+        [dst height] < RSX_HUD_H + RSX_HUD_MARGIN_Y) return;
+    const u64 now_us = mtl_hud_now_us();
+    if (!s_mtl_hud.initialized) {
+        const char* title = getenv("PS3_TITLE");
+        const char* gpu = s_dev ? [[s_dev name] UTF8String] : "Apple GPU";
+        rsx_hud_init(&s_mtl_hud, title, gpu, now_us);
+        s_mtl_hud_fps_win_us = now_us;
+        s_mtl_hud_fps_frames = 0;
+        MTLTextureDescriptor* td = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:[dst pixelFormat]
+                                         width:RSX_HUD_W
+                                        height:RSX_HUD_H
+                                     mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        s_mtl_hud_tex = [s_dev newTextureWithDescriptor:td];
+    }
+    if (!s_mtl_hud_tex) return;
+    rsx_hud_record_present(&s_mtl_hud, now_us);
+    s_mtl_hud_fps_frames++;
+    if (now_us >= s_mtl_hud_fps_win_us + 1000000ull) {
+        const double dt = (double)(now_us - s_mtl_hud_fps_win_us) / 1000000.0;
+        const u32 fps = dt > 0.0 ? (u32)(s_mtl_hud_fps_frames / dt + 0.5) : 0u;
+        rsx_hud_set_fps(&s_mtl_hud, fps);
+        s_mtl_hud_fps_win_us = now_us;
+        s_mtl_hud_fps_frames = 0;
+    }
+    if (rsx_hud_render_if_due(&s_mtl_hud, now_us, s_mtl_hud_buf)) {
+        if ([dst pixelFormat] == MTLPixelFormatBGRA8Unorm ||
+            [dst pixelFormat] == MTLPixelFormatBGRA8Unorm_sRGB) {
+            for (u32 i = 0; i < RSX_HUD_W * RSX_HUD_H; i++) {
+                const u32 p = s_mtl_hud_buf[i];
+                s_mtl_hud_buf[i] = (p & 0xFF00FF00u) |
+                                   ((p & 0x00FF0000u) >> 16) |
+                                   ((p & 0x000000FFu) << 16);
+            }
+        }
+        [s_mtl_hud_tex replaceRegion:MTLRegionMake2D(0, 0, RSX_HUD_W, RSX_HUD_H)
+                         mipmapLevel:0
+                           withBytes:s_mtl_hud_buf
+                         bytesPerRow:RSX_HUD_W * 4];
+    }
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return;
+    [blit copyFromTexture:s_mtl_hud_tex
+              sourceSlice:0
+              sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(RSX_HUD_W, RSX_HUD_H, 1)
+                toTexture:dst
+         destinationSlice:0
+         destinationLevel:0
+        destinationOrigin:MTLOriginMake(RSX_HUD_MARGIN_X, RSX_HUD_MARGIN_Y, 0)];
+    [blit endEncoding];
+}
+
 static void eng_encode_and_commit(id<MTLTexture> present_dst)
 {
     s_eng_checked_completed = 0;
@@ -4292,7 +4563,10 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
         const uint64_t ft_e0 = PS3_FT_ON() ? ps3_ft_now() : 0;
         const u32 ft_nrec = s_eng_rec_count;
         eng_encode_records(cb, stage);
-        if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
+        if (present_dst && dst) {
+            eng_blit_to_display(cb, present_dst, dst);
+            eng_blit_hud(cb, dst);
+        }
         if (drawable) { fps_track_drawable(drawable); [cb presentDrawable:drawable]; }
         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
         if (windowed_present) {
@@ -4475,9 +4749,12 @@ static const rsx_draw_backend s_engine_backend = {
     .color_target_create  = eng_color_target_create,
     .color_target_release = eng_obj_release,
     .surface_view         = eng_surface_view,
+    .cube_target_view     = eng_cube_target_view,
+    .cube_target_last     = eng_cube_target_last,
     .depth_target_create  = eng_depth_target_create,
     .depth_target_release = eng_obj_release,
     .depth_snapshot       = eng_depth_snapshot,
+    .depth_constant       = eng_depth_constant,
     .depth_readback       = eng_depth_readback,
     .color_snapshot       = eng_color_snapshot,
     .depth_as_color       = eng_depth_as_color,
@@ -4486,6 +4763,7 @@ static const rsx_draw_backend s_engine_backend = {
     .bind_targets         = eng_bind_targets,
     .bind_pipeline        = eng_bind_pipeline,
     .bind_vs_constants    = eng_bind_vs_constants,
+    .bind_vs_constants_range = eng_bind_vs_constants_range,
     .bind_ps_constants    = eng_bind_ps_constants,
     .bind_textures        = eng_bind_textures,
     .bind_vertex_textures = eng_bind_vertex_textures,
@@ -4494,6 +4772,7 @@ static const rsx_draw_backend s_engine_backend = {
     .set_stencil_ref      = eng_set_stencil_ref,
     .set_depth_bias       = eng_set_depth_bias,
     .draw                 = eng_draw,
+    .draw_fill            = eng_draw_fill,
     .clear_color          = eng_clear_color,
     .clear_depth_stencil  = eng_clear_depth_stencil,
     .clear_color_rect     = eng_clear_color_rect,

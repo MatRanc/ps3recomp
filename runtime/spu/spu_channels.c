@@ -344,6 +344,17 @@ static spu_ftz_state spu_ftz_mode_enter(void)
     _mm_setcsr(v | 0x8040u);                    /* FTZ | DAZ */
     st.mxcsr = v;
     return st;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    const int approx = spu_float_approx_key_on();
+    const int on = approx || spu_ftz_key_on();
+    if (!on) { g_spu_ftz_variant = 0; return st; }
+    uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    g_spu_ftz_variant = approx ? 2 : 1;
+    if ((fpcr & (1ull << 24)) != 0) return st;  /* FZ already set */
+    __asm__ volatile("msr fpcr, %0" :: "r"(fpcr | (1ull << 24)));
+    st.mxcsr = (uint32_t)fpcr;
+    return st;
 #else
     g_spu_ftz_variant = 0;
     return st;
@@ -353,6 +364,11 @@ static void spu_ftz_mode_leave(spu_ftz_state st)
 {
 #if defined(__x86_64__) || defined(__i386__)
     if (st.mxcsr != 0xFFFFFFFFu) _mm_setcsr(st.mxcsr);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    if (st.mxcsr != 0xFFFFFFFFu) {
+        uint64_t fpcr = (uint64_t)st.mxcsr;
+        __asm__ volatile("msr fpcr, %0" :: "r"(fpcr));
+    }
 #else
     (void)st;
 #endif

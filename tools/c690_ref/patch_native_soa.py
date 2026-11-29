@@ -36,21 +36,27 @@ extern int c690_soa_try(spu_context*, uint32_t, int, void (*)(spu_context*)) __a
 def main() -> int:
     path = sys.argv[1]
     s = open(path).read()
-    m = re.search(r"^void (\w+_)spu_func_0000FDA0_body\(spu_context\* ctx\);\n", s, re.M)
+    m = re.search(r"^void (\w+_)spu_func_0000FDA0(?:_body)?\(spu_context\* ctx\);\n", s, re.M)
     if not m:
-        raise SystemExit("0xFDA0 wrapper not found: run patch_cull_hooks.py first")
+        m = re.search(r"^void (\w+_)spu_func_0000FDA0\(spu_context\* ctx\) \{\n", s, re.M)
+    if not m:
+        raise SystemExit("0xFDA0 function not found")
     p = m.group(1) + "spu_func_0000"
     call = "        if (c690_soa_try && c690_soa_try(ctx, 0x%su, SPU_TWIN_VARIANT, %s%s_body)) return;\n"
 
     changed = 0
-    # 0xFDA0: first statement of the existing wrapper.
-    if f"c690_soa_try(ctx, 0xFDA0u" not in s:
-        head = f"void {p}FDA0(spu_context* ctx) {{\n"
-        assert s.count(head) == 1, "0xFDA0 wrapper head"
-        s = s.replace(head, head + call % ("FDA0", p, "FDA0"))
-        changed += 1
+    # 0xFDA0: either already wrapped by patch_cull_hooks.py --capture, or wrap it here.
+    lsas = ["FA20", "FA58", "FCB8", "6D68", "7998", "8160", "D080", "F520"]
+    if f"void {p}FDA0_body(spu_context* ctx);\n" in s:
+        if f"c690_soa_try(ctx, 0xFDA0u" not in s:
+            head = f"void {p}FDA0(spu_context* ctx) {{\n"
+            assert s.count(head) == 1, "0xFDA0 wrapper head"
+            s = s.replace(head, head + call % ("FDA0", p, "FDA0"))
+            changed += 1
+    else:
+        lsas.append("FDA0")
 
-    for lsa in ("FA20", "FA58", "FCB8", "6D68", "7998", "8160", "D080", "F520"):
+    for lsa in lsas:
         if f"c690_soa_try(ctx, 0x{lsa}u" in s:
             continue
         head = f"void {p}{lsa}(spu_context* ctx) {{\n"

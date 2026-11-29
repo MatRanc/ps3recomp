@@ -458,13 +458,17 @@ static void apply_to_thread(pin_thread* slot, pthread_t pt, uint64_t mask)
             SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
-#else
+#elif defined(__linux__)
     (void)slot;
     cpu_set_t set;
     CPU_ZERO(&set);
     for (unsigned i = 0; i < MAX_CPU; i++)
         if (mask & ((uint64_t)1 << i)) CPU_SET(i, &set);
     pthread_setaffinity_np(pt, sizeof set, &set);
+#else
+    (void)slot;
+    (void)pt;
+    (void)mask;
 #endif
 }
 

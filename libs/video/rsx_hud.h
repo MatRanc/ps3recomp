@@ -222,10 +222,17 @@ static inline void rsx_hud_init(rsx_hud_state* h, const char* title, const char*
     h->initialized = 1;
     snprintf(h->title, sizeof h->title, "%s",
              (title && *title) ? title : "MLB The Show 16");
+#ifdef __APPLE__
+    if (gpu_name && *gpu_name)
+        snprintf(h->gpu, sizeof h->gpu, "Metal | %s", gpu_name);
+    else
+        snprintf(h->gpu, sizeof h->gpu, "Metal");
+#else
     if (gpu_name && *gpu_name)
         snprintf(h->gpu, sizeof h->gpu, "Vulkan | %s", gpu_name);
     else
         snprintf(h->gpu, sizeof h->gpu, "Vulkan");
+#endif
     for (int i = 0; i < RSX_HUD_SAMPLES; i++) h->history[i] = 16.6f;
     h->fps = 0;
     h->last_ms = 16.6f;
