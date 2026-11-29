@@ -3504,26 +3504,36 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     }
 
     NSError* err = nil;
+    id<MTLRenderPipelineState> pso = nil;
+    int bin_hit = 0;
     if (@available(macOS 11.0, iOS 14.0, *)) {
-        if (s_eng_bin_archive) pd.binaryArchives = @[s_eng_bin_archive];
+        if (s_eng_bin_archive) {
+            pd.binaryArchives = @[s_eng_bin_archive];
+            /* Fast probe: load straight from binary archive without invoking the
+             * shader compiler if already cached. */
+            NSError* merr = nil;
+            pso = [s_dev newRenderPipelineStateWithDescriptor:pd
+                                                      options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                   reflection:nil
+                                                        error:&merr];
+            if (pso) bin_hit = 1;
+        }
     }
-    id<MTLRenderPipelineState> pso =
-        [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pso) {
+        pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    }
     if (!pso) {
         fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
                 [[err localizedDescription] UTF8String]);
         return 0;
     }
-    if (@available(macOS 11.0, iOS 14.0, *)) {
-        if (s_eng_bin_archive && s_eng_bin_archive_path) {
-            @autoreleasepool {
-                NSError* aerr = nil;
-                if ([s_eng_bin_archive addRenderPipelineFunctionsWithDescriptor:pd error:&aerr]) {
-                    s_eng_bin_archive_dirty++;
-                    if ((s_eng_bin_archive_dirty % 32u) == 0u) {
-                        NSError* serr = nil;
-                        [s_eng_bin_archive serializeToURL:[NSURL fileURLWithPath:s_eng_bin_archive_path]
-                                                    error:&serr];
+    if (!bin_hit) {
+        if (@available(macOS 11.0, iOS 14.0, *)) {
+            if (s_eng_bin_archive && s_eng_bin_archive_path) {
+                @autoreleasepool {
+                    NSError* aerr = nil;
+                    if ([s_eng_bin_archive addRenderPipelineFunctionsWithDescriptor:pd error:&aerr]) {
+                        s_eng_bin_archive_dirty++;
                     }
                 }
             }
