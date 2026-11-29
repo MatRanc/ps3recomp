@@ -867,6 +867,12 @@ static int create_window_impl(const char* title)
     s_layer.pixelFormat     = MTLPixelFormatBGRA8Unorm;
     s_layer.framebufferOnly = YES;
     s_layer.drawableSize    = CGSizeMake((CGFloat)s_width, (CGFloat)s_height);
+    {
+        const char* vs = getenv("PS3RECOMP_METAL_VSYNC");
+        if (vs && strcmp(vs, "0") == 0) {
+            s_layer.displaySyncEnabled = NO;
+        }
+    }
 
     NSView* view = [s_window contentView];
     [view setWantsLayer:YES];
