@@ -9796,8 +9796,21 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
             if (!part) continue;
             if (part == 2 && g.be->clear_color_rect) {
                 eng_log_rect_clear("colour", rc, s->w, s->h);
+                u32 hr[4] = { rc[0], rc[1], rc[2], rc[3] };
+                if (s->host_w && s->host_w != s->w) {
+                    const float sx = (float)s->host_w / (float)s->w;
+                    const float sy = (float)s->host_h / (float)s->h;
+                    hr[0] = (u32)(hr[0] * sx);
+                    hr[1] = (u32)(hr[1] * sy);
+                    hr[2] = (u32)(hr[2] * sx + 0.5f);
+                    hr[3] = (u32)(hr[3] * sy + 0.5f);
+                    if (hr[0] > s->host_w) hr[0] = s->host_w;
+                    if (hr[1] > s->host_h) hr[1] = s->host_h;
+                    if (hr[0] + hr[2] > s->host_w) hr[2] = s->host_w - hr[0];
+                    if (hr[1] + hr[3] > s->host_h) hr[3] = s->host_h - hr[1];
+                }
                 g.be->clear_color_rect(g.be->user, s->handle, rgba,
-                                       rc[0], rc[1], rc[2], rc[3]);
+                                       hr[0], hr[1], hr[2], hr[3]);
             } else
                 g.be->clear_color(g.be->user, s->handle, rgba);
             wrote = 1;
@@ -9845,9 +9858,22 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
                 g.be->clear_depth_stencil(g.be->user, handle,
                                           RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL,
                                           1.0f, 0);
+            u32 hr[4] = { rc[0], rc[1], rc[2], rc[3] };
+            if (z->host_w && z->host_w != z->w) {
+                const float sx = (float)z->host_w / (float)z->w;
+                const float sy = (float)z->host_h / (float)z->h;
+                hr[0] = (u32)(hr[0] * sx);
+                hr[1] = (u32)(hr[1] * sy);
+                hr[2] = (u32)(hr[2] * sx + 0.5f);
+                hr[3] = (u32)(hr[3] * sy + 0.5f);
+                if (hr[0] > z->host_w) hr[0] = z->host_w;
+                if (hr[1] > z->host_h) hr[1] = z->host_h;
+                if (hr[0] + hr[2] > z->host_w) hr[2] = z->host_w - hr[0];
+                if (hr[1] + hr[3] > z->host_h) hr[3] = z->host_h - hr[1];
+            }
             g.be->clear_depth_stencil_rect(g.be->user, handle, flags, depth,
                                            z16 ? 0 : (u8)(zs & 0xFFu),
-                                           rc[0], rc[1], rc[2], rc[3]);
+                                           hr[0], hr[1], hr[2], hr[3]);
         } else {
             g.be->clear_depth_stencil(g.be->user, handle, flags,
                                       depth, z16 ? 0 : (u8)(zs & 0xFFu));

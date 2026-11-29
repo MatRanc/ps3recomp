@@ -3274,9 +3274,11 @@ static u32 eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fmt)
             return 0;
         }
     }
+    const u32 dw = (u32)[src width];
+    const u32 dh = (u32)[src height];
     MTLTextureDescriptor* td =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:formats[k]
-                                                           width:w height:h
+                                                           width:dw height:dh
                                                        mipmapped:NO];
     /* PixelFormatView: the unit samples it through surface_view's swizzle. */
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
