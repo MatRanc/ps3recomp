@@ -3051,10 +3051,12 @@ static int eng_init(void* user, u32 width, u32 height)
                             [path UTF8String]);
                 } else {
                     bad.url = nil;
-                    s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:nil];
+                    berr = nil;
+                    s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
                 }
             } else {
-                s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:nil];
+                NSError* berr = nil;
+                s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
             }
             s_eng_bin_archive_dirty = 0;
         }
@@ -3112,8 +3114,9 @@ static void eng_shutdown(void* user)
     s_eng_depth_staging = nil;
     if (@available(macOS 11.0, iOS 14.0, *)) {
         if (s_eng_bin_archive && s_eng_bin_archive_path && s_eng_bin_archive_dirty) {
+            NSError* serr = nil;
             [s_eng_bin_archive serializeToURL:[NSURL fileURLWithPath:s_eng_bin_archive_path]
-                                        error:nil];
+                                        error:&serr];
         }
         s_eng_bin_archive = nil;
         s_eng_bin_archive_path = nil;
@@ -3513,11 +3516,15 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     }
     if (@available(macOS 11.0, iOS 14.0, *)) {
         if (s_eng_bin_archive && s_eng_bin_archive_path) {
-            if ([s_eng_bin_archive addRenderPipelineFunctionsWithDescriptor:pd error:nil]) {
-                s_eng_bin_archive_dirty++;
-                if ((s_eng_bin_archive_dirty % 32u) == 0u) {
-                    [s_eng_bin_archive serializeToURL:[NSURL fileURLWithPath:s_eng_bin_archive_path]
-                                                error:nil];
+            @autoreleasepool {
+                NSError* aerr = nil;
+                if ([s_eng_bin_archive addRenderPipelineFunctionsWithDescriptor:pd error:&aerr]) {
+                    s_eng_bin_archive_dirty++;
+                    if ((s_eng_bin_archive_dirty % 32u) == 0u) {
+                        NSError* serr = nil;
+                        [s_eng_bin_archive serializeToURL:[NSURL fileURLWithPath:s_eng_bin_archive_path]
+                                                    error:&serr];
+                    }
                 }
             }
         }
