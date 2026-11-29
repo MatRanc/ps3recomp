@@ -266,6 +266,19 @@ int rsx_wcb_store(void* host_dst, const void* src, size_t n)
         return 0;
     }
 #endif
+    /* Without /proc/self/mem (macOS, Windows), memcpy must never fault on a
+     * PROT_READ (texdirty) or PROT_NONE (WCB) page — especially when called
+     * from inside the SIGSEGV signal handler where SIGSEGV is masked and a
+     * re-fault loops forever in memmove. Open the destination pages RW first. */
+    if (s_wcbm.inited) {
+        const uintptr_t pg = wcb_page_size();
+        const uintptr_t lo = (uintptr_t)host_dst & ~(pg - 1u);
+        const uintptr_t hi = ((uintptr_t)host_dst + n + pg - 1u) & ~(pg - 1u);
+        wcb_lock();
+        wcb_set_access(lo, hi, 1);
+        td_forget_prot_locked(lo, hi);
+        wcb_unlock();
+    }
     memcpy(host_dst, src, n);
     return 0;
 }
@@ -470,9 +483,23 @@ static void wcb_resolve_slot(int i, int reason)
             }
         }
     for (int k = 0; k < n; k++) wcb_set_access(s_wcbm.r[group[k]].lo, s_wcbm.r[group[k]].hi, 1);
+    uint32_t cookies[RSX_WCB_MAX_REGIONS];
+    for (int k = 0; k < n; k++) cookies[k] = s_wcbm.r[group[k]].cookie;
     wcb_unlock();
-    for (int k = 0; k < n; k++)
-        wcb_run_and_release(group[k], k == 0 ? reason : RSX_WCB_REASON_FLUSH);
+    for (int k = 0; k < n; k++) {
+        const int rsn = k == 0 ? reason : RSX_WCB_REASON_FLUSH;
+        s_wcbm.c.resolves++;
+        if (rsn == RSX_WCB_REASON_REQUEST) s_wcbm.c.requests++;
+        else s_wcbm.c.inline_resolves++;
+        if (s_wcbm.fn) s_wcbm.fn(s_wcbm.user, cookies[k], rsn);
+    }
+    wcb_lock();
+    for (int k = 0; k < n; k++) {
+        const int slot = group[k];
+        if (s_wcbm.r[slot].state == WCB_RESOLVING && s_wcbm.r[slot].cookie == cookies[k])
+            wcb_release_locked(slot);
+    }
+    wcb_unlock();
 }
 
 /* Owner thread: resolve every armed region whose pages meet [lo, hi). */
