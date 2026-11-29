@@ -374,6 +374,8 @@ void disk_sweep_tmp(const std::string& dir)
 #endif
 }
 
+u32 disk_prefetch(unsigned long long* bytes);
+
 /* Reads the switch once. A value that is not an on-word is the directory. */
 void disk_env(DiskCache& c)
 {
@@ -399,6 +401,20 @@ void disk_env(DiskCache& c)
     }
     disk_sweep_tmp(c.dir);
     c.on = true;
+    /* Warm the page cache in the background. Only the async pipeline worker
+     * (PS3RECOMP_PIPE_ASYNC, off by default) used to do this, so normal play
+     * read every shader cold mid-frame; on a slow SATA disk a single cache hit
+     * took 80-384 ms in the bunt view. PS3RECOMP_SHADER_CACHE_PREFETCH=0 skips it. */
+    {
+        const char* pf = getenv("PS3RECOMP_SHADER_CACHE_PREFETCH");
+        if (!pf || !*pf || strcmp(pf, "0") != 0)
+            std::thread([] {
+                unsigned long long bytes = 0;
+                const u32 files = disk_prefetch(&bytes);
+                fprintf(stderr, "[shader-cache] prefetched %u files, %.1f MiB\n",
+                        (unsigned)files, (double)bytes / (1024.0 * 1024.0));
+            }).detach();
+    }
     c.stable_key = on_word(getenv("PS3RECOMP_SHADER_CACHE_STABLE_KEY"));
     static bool registered = false;
     if (!registered) { registered = true; atexit(disk_atexit); }
@@ -568,7 +584,7 @@ u32 disk_prefetch(unsigned long long* bytes)
     if (h == INVALID_HANDLE_VALUE) { if (bytes) *bytes = 0; return 0; }
     u32 files = 0;
     unsigned long long total = 0;
-    const unsigned long long cap = 64ull << 20;
+    const unsigned long long cap = 1024ull << 20;   /* page cache only; the bytes are not kept */
     do {
         const char* name = fd.cFileName;
         const size_t len = strlen(name);
@@ -599,7 +615,7 @@ done:
     if (!d) { if (bytes) *bytes = 0; return 0; }
     u32 files = 0;
     unsigned long long total = 0;
-    const unsigned long long cap = 64ull << 20;
+    const unsigned long long cap = 1024ull << 20;   /* page cache only; the bytes are not kept */
     struct dirent* e;
     while ((e = readdir(d))) {
         const char* name = e->d_name;

@@ -490,10 +490,26 @@ static void vk_pipe_cache_save(void)
     if (f) {
         const size_t w = fwrite(data, 1, sz, f);
         fclose(f);
-        if (w == sz) { rename(tmp, s_pipe_cache_path); s_pipe_cache_dirty = 0; }
+        if (w == sz) {
+            rename(tmp, s_pipe_cache_path); s_pipe_cache_dirty = 0;
+            VK_LOG("pipeline cache %s: %zu bytes saved\n", s_pipe_cache_path, sz);
+        }
         else remove(tmp);
     }
     free(data);
+}
+
+/* The window-close quit path ends the process with exit(0) after the title's
+ * exit grace (cellSysutil.c), so the backend shutdown -- the only other save
+ * site -- never runs and every session recompiled its pipelines mid-play.
+ * Save from atexit too. The cache is internally synchronised (created without
+ * EXTERNALLY_SYNCHRONIZED), so the walker may still be creating pipelines, and
+ * the file is written to .tmp and renamed, so an interrupted save is harmless. */
+static void vk_pipe_cache_save_at_exit(void)
+{
+    static int done = 0;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    vk_pipe_cache_save();
 }
 
 /* Mark the pipeline cache dirty after a compilation; vkGetPipelineCacheData()
@@ -561,6 +577,7 @@ static void vk_pipe_cache_init(void)
                s_pipe_cache_path, (int)r);
     } else {
         VK_LOG("pipeline cache %s: %zu bytes loaded\n", s_pipe_cache_path, sz);
+        atexit(vk_pipe_cache_save_at_exit);
     }
 }
 
