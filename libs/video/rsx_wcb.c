@@ -39,12 +39,16 @@
 #if defined(_MSC_VER) && !defined(__clang__)
   #include <intrin.h>
   #define WCB_LOAD(p)        (*(volatile long*)(p))
+  #define WCB_LOAD64(p)      (*(volatile uint64_t*)(p))
+  #define WCB_STORE64(p, v)  (*(volatile uint64_t*)(p) = (uint64_t)(v))
   #define WCB_ADD64(p, v)    InterlockedExchangeAdd64((volatile LONG64*)(p), (LONG64)(v))
   static int wcb_cas_lock(volatile long* l) { return InterlockedCompareExchange(l, 1, 0) == 0; }
   static void wcb_unlock_word(volatile long* l) { InterlockedExchange(l, 0); }
   typedef volatile long wcb_lock_t;
 #else
   #define WCB_LOAD(p)        __atomic_load_n((p), __ATOMIC_ACQUIRE)
+  #define WCB_LOAD64(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+  #define WCB_STORE64(p, v)  __atomic_store_n((p), (uint64_t)(v), __ATOMIC_RELEASE)
   #define WCB_ADD64(p, v)    __atomic_fetch_add((p), (uint64_t)(v), __ATOMIC_RELAXED)
   typedef int wcb_lock_t;
   static int wcb_cas_lock(volatile int* l)
@@ -162,6 +166,11 @@ static struct {
      * rsx_wcb_access: a stale value can only miss a region armed a moment
      * ago, whose access then faults and resolves the ordinary way. */
     volatile uintptr_t env_lo, env_hi;
+    /* L1-resident 64 KB chunk bitmap covering vm_base + [0..4 GB): lets
+     * rsx_wcb_access() reject non-armed guest addresses in 1 bit test without
+     * taking wcb_lock() or scanning s_wcbm.r[]. */
+    uint64_t   chunk_bits[1024];
+    volatile int chunk_outside;
     struct { uintptr_t lo, hi; } recent[WCB_RECENT];
     uint32_t   recent_next;
     uint64_t   timeout_ns;
@@ -304,6 +313,45 @@ static void wcb_reopen_uncovered(int i)
     }
 }
 
+static void wcb_chunk_mark_locked(uintptr_t lo, uintptr_t hi)
+{
+    const uintptr_t base = (uintptr_t)vm_base;
+    if (!base || lo < base || hi <= lo || hi > base + (uintptr_t)0x100000000ull) {
+        s_wcbm.chunk_outside = 1;
+        return;
+    }
+    const uint32_t c0 = (uint32_t)((lo - base) >> 16);
+    const uint32_t c1 = (uint32_t)(((hi - 1u) - base) >> 16);
+    for (uint32_t c = c0; c <= c1; c++) {
+        const uint32_t w = c >> 6;
+        WCB_STORE64(&s_wcbm.chunk_bits[w], s_wcbm.chunk_bits[w] | (1ull << (c & 63u)));
+    }
+}
+
+static void wcb_chunk_rebuild_locked(void)
+{
+    uint64_t tmp[1024];
+    memset(tmp, 0, sizeof tmp);
+    int outside = 0;
+    const uintptr_t base = (uintptr_t)vm_base;
+    for (uint32_t k = 0; k < s_wcbm.n; k++) {
+        if (s_wcbm.r[k].state == WCB_FREE) continue;
+        const uintptr_t rlo = s_wcbm.r[k].lo, rhi = s_wcbm.r[k].hi;
+        if (!base || rlo < base || rhi <= rlo || rhi > base + (uintptr_t)0x100000000ull) {
+            outside = 1;
+            continue;
+        }
+        const uint32_t c0 = (uint32_t)((rlo - base) >> 16);
+        const uint32_t c1 = (uint32_t)(((rhi - 1u) - base) >> 16);
+        for (uint32_t c = c0; c <= c1; c++)
+            tmp[c >> 6] |= 1ull << (c & 63u);
+    }
+    for (uint32_t w = 0; w < 1024u; w++) {
+        if (s_wcbm.chunk_bits[w] != tmp[w]) WCB_STORE64(&s_wcbm.chunk_bits[w], tmp[w]);
+    }
+    s_wcbm.chunk_outside = outside;
+}
+
 static void wcb_release_locked(int i)
 {
     wcb_region* r = &s_wcbm.r[i];
@@ -325,6 +373,7 @@ static void wcb_release_locked(int i)
         }
     s_wcbm.env_lo = lo;
     s_wcbm.env_hi = hi;
+    wcb_chunk_rebuild_locked();
 }
 
 int rsx_wcb_protect(uint32_t cookie, void* host, size_t len)
@@ -351,6 +400,7 @@ int rsx_wcb_protect(uint32_t cookie, void* host, size_t len)
     if ((uint32_t)slot >= s_wcbm.n) s_wcbm.n = (uint32_t)slot + 1u;
     if (s_wcbm.pending == 0 || lo < s_wcbm.env_lo) s_wcbm.env_lo = lo;
     if (s_wcbm.pending == 0 || hi > s_wcbm.env_hi) s_wcbm.env_hi = hi;
+    wcb_chunk_mark_locked(lo, hi);
     s_wcbm.pending++;
     s_wcbm.c.protected_regions++;
     wcb_unlock();
@@ -532,6 +582,25 @@ void rsx_wcb_access(const void* host, size_t len)
     const uintptr_t lo = (uintptr_t)host & ~(pg - 1u);
     const uintptr_t hi = ((uintptr_t)host + len + pg - 1u) & ~(pg - 1u);
     if (hi <= s_wcbm.env_lo || lo >= s_wcbm.env_hi) return;
+    if (!WCB_LOAD(&s_wcbm.chunk_outside)) {
+        const uintptr_t base = (uintptr_t)vm_base;
+        if (base && lo >= base && hi <= base + (uintptr_t)0x100000000ull) {
+            const uint32_t c0 = (uint32_t)((lo - base) >> 16);
+            const uint32_t c1 = (uint32_t)(((hi - 1u) - base) >> 16);
+            if (c0 == c1) {
+                if (!(WCB_LOAD64(&s_wcbm.chunk_bits[c0 >> 6]) & (1ull << (c0 & 63u))))
+                    return;
+            } else {
+                int hit = 0;
+                for (uint32_t c = c0; c <= c1; c++) {
+                    if (WCB_LOAD64(&s_wcbm.chunk_bits[c >> 6]) & (1ull << (c & 63u))) {
+                        hit = 1; break;
+                    }
+                }
+                if (!hit) return;
+            }
+        }
+    }
     if (wcb_owner()) wcb_resolve_span_owner(lo, hi, RSX_WCB_REASON_EXPLICIT);
     else         wcb_request_span(lo, hi);
 }

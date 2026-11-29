@@ -3161,6 +3161,24 @@ static void vk_present_dump_small(const unsigned char* rgba)
     n++;
 }
 
+/* Nonzero when the pending present copied the full image into s_vk.readback
+ * (only on dump frames or when PS3RECOMP_PRESENT_DUMP_DIR is active); normal
+ * frames copy only a 1x1 centre pixel (4 bytes instead of 8.3 MB at 1080p). */
+static int s_present_rb_full;
+
+static int vk_present_need_full_rb(void)
+{
+    static int pd_on = -1;
+    if (pd_on < 0) {
+        const char* e = getenv("PS3RECOMP_PRESENT_DUMP_DIR");
+        pd_on = (e && *e) ? 1 : 0;
+    }
+    if (pd_on) return 1;
+    if (s_vk.dump_path && s_vk.dump_every && ((s_vk.presented + 1u) % s_vk.dump_every) == 0)
+        return 1;
+    return 0;
+}
+
 /* present_mu held. */
 static void vk_present_complete_locked(void)
 {
@@ -3176,12 +3194,17 @@ static void vk_present_complete_locked(void)
 
     vk_invalidate(&s_vk.readback);
     const unsigned char* px = (const unsigned char*)s_vk.readback.ptr;
-    size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
-    s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
+    if (s_present_rb_full) {
+        size_t c = ((size_t)(s_vk.height / 2) * s_vk.width + s_vk.width / 2) * 4;
+        s_vk.last_center = ((u32)px[c] << 16) | ((u32)px[c + 1] << 8) | (u32)px[c + 2];
+    } else {
+        s_vk.last_center = ((u32)px[0] << 16) | ((u32)px[1] << 8) | (u32)px[2];
+    }
     s_vk.presented++;
-    if (s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0) vk_dump_ppm(px);
-    s_present_dump_px = px;
-    s_present_dump_px_valid = 1;
+    if (s_present_rb_full && s_vk.dump_path && (s_vk.presented % s_vk.dump_every) == 0)
+        vk_dump_ppm(px);
+    s_present_dump_px = s_present_rb_full ? px : NULL;
+    s_present_dump_px_valid = s_present_rb_full;
     vk_present_window();
 }
 
@@ -3204,17 +3227,25 @@ static VkCommandBuffer vk_present_record_begin(void)
 static void vk_present_record_end(VkCommandBuffer cb)
 {
     vk_barrier_image_on(cb, s_vk.color.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-    VkBufferImageCopy region = {
-        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .imageExtent = { s_vk.width, s_vk.height, 1 },
-    };
+    const int full = vk_present_need_full_rb();
+    s_present_rb_full = full;
+    VkBufferImageCopy region = full
+        ? (VkBufferImageCopy){
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { s_vk.width, s_vk.height, 1 },
+          }
+        : (VkBufferImageCopy){
+            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageOffset = { (int32_t)(s_vk.width / 2), (int32_t)(s_vk.height / 2), 0 },
+            .imageExtent = { 1, 1, 1 },
+          };
     pvkCmdCopyImageToBuffer(cb, s_vk.color.img, VK_IMAGE_LAYOUT_GENERAL,
                             s_vk.readback.buf, 1, &region);
     VkBufferMemoryBarrier host = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer = s_vk.readback.buf, .offset = 0, .size = VK_WHOLE_SIZE,
+        .buffer = s_vk.readback.buf, .offset = 0, .size = full ? VK_WHOLE_SIZE : 256u,
     };
     pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                           0, 0, NULL, 1, &host, 0, NULL);
@@ -4242,7 +4273,8 @@ static u32 vk_eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_forma
  * face-content change, and hand back a cube-view handle. The cache is keyed
  * by the six face windows, their colour serials and the crossbar, so every
  * draw in a frame reuses the same image and no face is copied twice. */
-#define VK_CUBE_RT_CACHE 32
+#define VK_CUBE_RT_CACHE 256
+#define VK_CUBE_RT_HINT  512u
 typedef struct {
     int      used;
     rsx_be_cube_face face[6];
@@ -4254,6 +4286,7 @@ typedef struct {
 } vk_cube_rt;
 
 static vk_cube_rt s_cube_rt[VK_CUBE_RT_CACHE];
+static u16 s_cube_rt_hint[VK_CUBE_RT_HINT]; /* 0 = empty, slot + 1 otherwise */
 static unsigned long long s_cube_rt_tick;
 
 /* Copy each face window into one layer of the cube image, in command order.
@@ -4298,13 +4331,25 @@ static u32 vk_eng_cube_target_view(void* user, u32 location, u32 offset,
     if (!w || w != h) return 0;
     vk_cube_rt* e = NULL;
     int spare = -1;
-    for (u32 i = 0; i < VK_CUBE_RT_CACHE; i++) {
-        vk_cube_rt* c = &s_cube_rt[i];
-        if (!c->used) { if (spare < 0) spare = (int)i; continue; }
-        if (c->w == w && c->h == h && c->fmt == fmt && c->remap == remap &&
+    const u32 hidx = ((offset >> 4) ^ (location << 12) ^ (remap * 31u)) & (VK_CUBE_RT_HINT - 1u);
+    const u16 hv = s_cube_rt_hint[hidx];
+    if (hv && hv <= VK_CUBE_RT_CACHE) {
+        vk_cube_rt* c = &s_cube_rt[hv - 1u];
+        if (c->used && c->w == w && c->h == h && c->fmt == fmt && c->remap == remap &&
             c->rsx_fmt == rsx_fmt && c->location == location &&
             c->offset == offset && !memcmp(c->face, faces, sizeof c->face)) {
-            e = c; break;
+            e = c;
+        }
+    }
+    if (!e) {
+        for (u32 i = 0; i < VK_CUBE_RT_CACHE; i++) {
+            vk_cube_rt* c = &s_cube_rt[i];
+            if (!c->used) { if (spare < 0) spare = (int)i; continue; }
+            if (c->w == w && c->h == h && c->fmt == fmt && c->remap == remap &&
+                c->rsx_fmt == rsx_fmt && c->location == location &&
+                c->offset == offset && !memcmp(c->face, faces, sizeof c->face)) {
+                e = c; s_cube_rt_hint[hidx] = (u16)(i + 1u); break;
+            }
         }
     }
     if (!e) {
@@ -4331,6 +4376,7 @@ static u32 vk_eng_cube_target_view(void* user, u32 location, u32 offset,
             memset(e, 0, sizeof *e);
             return 0;
         }
+        s_cube_rt_hint[hidx] = (u16)(spare + 1u);
     } else if (memcmp(e->serials, serials, sizeof e->serials)) {
         if (vk_cube_rt_copy(e->handle, faces, w, h)) return 0;
         memcpy(e->serials, serials, sizeof e->serials);
@@ -4925,7 +4971,8 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
  * level drew nothing but its clears. */
 #define VK_ENG_MAX_PIPE   8192
 #define VK_ENG_TOPOLOGIES 5
-#define VK_ENG_FB_CACHE   64
+#define VK_ENG_FB_CACHE   1024
+#define VK_ENG_FB_HASH    2048u
 
 typedef struct vk_eng_pipe {
     int                 used;
@@ -4958,6 +5005,7 @@ static int vk_eng_pipe_modules(vk_eng_pipe* P, const char* vs_hlsl, const char* 
 typedef struct vk_e2_state {
     VkRenderPass rp[VK_ENG_RT_FORMATS][RSX_BE_MAX_COLOR_TARGETS + 1]; /* by format, colour count */
     struct { u32 key[RSX_BE_MAX_COLOR_TARGETS + 1]; VkFramebuffer fb; } fb[VK_ENG_FB_CACHE];
+    u16          fb_hash[VK_ENG_FB_HASH]; /* 0 = empty, slot + 1 otherwise */
     u32          fb_count;
     vk_image     scratch_depth;                          /* when no zeta is bound */
     u32          scratch_w, scratch_h;
@@ -5289,6 +5337,7 @@ static void vk_eng_drop_framebuffers(void)
     for (u32 i = 0; i < s_e2.fb_count; i++)
         if (s_e2.fb[i].fb) pvkDestroyFramebuffer(s_vk.device, s_e2.fb[i].fb, NULL);
     s_e2.fb_count = 0;
+    memset(s_e2.fb_hash, 0, sizeof s_e2.fb_hash);
 }
 
 /* The render pass for `n` colour attachments of format `cf` plus depth,
@@ -5923,15 +5972,33 @@ static void vk_eng_set_blend_color(void* user, const float rgba[4])
     if (rgba) memcpy(s_e2.blend_color, rgba, sizeof s_e2.blend_color);
 }
 
+static inline u32 vk_eng_fb_hash(const u32 key[RSX_BE_MAX_COLOR_TARGETS + 1])
+{
+    u32 h = key[0] * 0x9E3779B1u ^ key[1] * 0x85EBCA77u ^
+            key[2] * 0xC2B2AE3Du ^ key[3] * 0x27D4EB2Fu ^
+            key[RSX_BE_MAX_COLOR_TARGETS] * 0x165667B1u;
+    h ^= h >> 16;
+    return h & (VK_ENG_FB_HASH - 1u);
+}
+
 static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, VkImageView dview,
                                         u32 dkey, u32 w, u32 h)
 {
     u32 key[RSX_BE_MAX_COLOR_TARGETS + 1] = { 0 };
     for (u32 i = 0; i < n; i++) key[i] = rt[i];
     key[RSX_BE_MAX_COLOR_TARGETS] = dkey;
-    for (u32 i = 0; i < s_e2.fb_count; i++)
+    u32 p = vk_eng_fb_hash(key);
+    for (u32 step = 0; step < VK_ENG_FB_HASH; step++) {
+        const u16 v = s_e2.fb_hash[p];
+        if (!v) break;
+        const u32 i = (u32)v - 1u;
         if (!memcmp(s_e2.fb[i].key, key, sizeof key)) return s_e2.fb[i].fb;
-    if (s_e2.fb_count >= VK_ENG_FB_CACHE) vk_eng_drop_framebuffers();
+        p = (p + 1u) & (VK_ENG_FB_HASH - 1u);
+    }
+    if (s_e2.fb_count >= VK_ENG_FB_CACHE) {
+        vk_eng_drop_framebuffers();
+        p = vk_eng_fb_hash(key);
+    }
     VkImageView views[RSX_BE_MAX_COLOR_TARGETS + 1];
     for (u32 i = 0; i < n; i++) views[i] = s_eobj[rt[i]].im.view;
     views[n] = dview;
@@ -5940,8 +6007,11 @@ static VkFramebuffer vk_eng_framebuffer(VkRenderPass rp, const u32* rt, u32 n, V
                                     .width = w, .height = h, .layers = 1 };
     VkFramebuffer fb = VK_NULL_HANDLE;
     if (pvkCreateFramebuffer(s_vk.device, &fci, NULL, &fb) != VK_SUCCESS) return VK_NULL_HANDLE;
-    memcpy(s_e2.fb[s_e2.fb_count].key, key, sizeof key);
-    s_e2.fb[s_e2.fb_count++].fb = fb;
+    const u32 slot = s_e2.fb_count++;
+    memcpy(s_e2.fb[slot].key, key, sizeof key);
+    s_e2.fb[slot].fb = fb;
+    while (s_e2.fb_hash[p]) p = (p + 1u) & (VK_ENG_FB_HASH - 1u);
+    s_e2.fb_hash[p] = (u16)(slot + 1u);
     return fb;
 }
 
@@ -6675,7 +6745,8 @@ static int vk_eng_draw_from(rsx_topology topology, const void* vertices,
                 }
             }
             if (tries || !s_eb_pending) { batched = 0; break; }
-            s_eb_why = 1; vk_eng_flush();
+            s_eb_why = 1;
+            if (s_ebs_on) vk_eng_flush_async(); else vk_eng_flush();
         }
         DP_T1(0);
         if (batched && !set) batched = 0;

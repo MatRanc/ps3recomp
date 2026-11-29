@@ -153,7 +153,7 @@ static int c690_no_subpixel_cull(void)
         } else {
             const char* rs = getenv("PS3RECOMP_RES_SCALE");
             int pct = (rs && *rs) ? atoi(rs) : 100;
-            cached = (pct >= 250) ? 2 : (pct > 100 ? 1 : 0);
+            cached = (pct > 100) ? 2 : 0;
         }
     }
     return cached;

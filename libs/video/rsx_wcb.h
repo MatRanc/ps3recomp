@@ -52,7 +52,7 @@ extern "C" {
 
 /* Regions the module tracks at once: every colour and depth target of the
  * engine with room to spare. */
-#define RSX_WCB_MAX_REGIONS 256
+#define RSX_WCB_MAX_REGIONS 512
 
 /* Why the resolve function runs. */
 #define RSX_WCB_REASON_FAULT    0   /* a guest access faulted on the region   */

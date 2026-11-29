@@ -90,7 +90,7 @@ extern u32 cellGcm_flip_frame_count(void) __attribute__((weak));
 
 /* ------------------------------------------------------------------------- */
 
-#define ENG_MAX_SURFACES   256
+#define ENG_MAX_SURFACES   1024
 #define ENG_MAX_ZDEPTHS    128
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE_MAX
 #define ENG_MAX_VTEXTURES  64
@@ -711,7 +711,7 @@ static void eng_tbloom_set(u32 location, u32 offset)
 }
 /* Open-addressed O(1) lookup tables for g.surfaces[] and g.zdepths[] keyed by
  * (location, offset), rebuilt alongside s_tbloom on target create/evict. */
-#define ENG_SURF_HASH 1024u
+#define ENG_SURF_HASH 4096u
 #define ENG_ZDEP_HASH 512u
 static u16 s_surf_idx[ENG_SURF_HASH]; /* 0 = empty, slot + 1 otherwise */
 static u16 s_zdep_idx[ENG_ZDEP_HASH];
@@ -1980,9 +1980,13 @@ static u64 eng_vp_hash(const u8* uc, u32 bytes, u64 seed)
  * those bytes compare equal the size, the hash and the analysis are the same;
  * a memcmp is far cheaper than the walks and the byte-serial hash it replaces.
  * Per thread, so a record worker never sees another thread's entry. */
-#define ENG_FP_MEMO        16
-#define ENG_FP_MEMO_BYTES  4096u
-#define ENG_VPA_MEMO       8
+#define ENG_FP_MEMO_SETS   128u
+#define ENG_FP_MEMO_WAYS   2u
+#define ENG_FP_MEMO        (ENG_FP_MEMO_SETS * ENG_FP_MEMO_WAYS)
+#define ENG_FP_MEMO_BYTES  8192u
+#define ENG_VPA_MEMO_SETS  32u
+#define ENG_VPA_MEMO_WAYS  2u
+#define ENG_VPA_MEMO       (ENG_VPA_MEMO_SETS * ENG_VPA_MEMO_WAYS)
 typedef struct {
     const u8* uc;
     u32 size;
@@ -1997,12 +2001,12 @@ typedef struct {
     rsx_vp_input_analysis analysis;
     u8 copy[RSX_DSP_VP_INSTR * 16u];
 } eng_vpa_memo;
-static __thread eng_fp_memo t_fp_memo[ENG_FP_MEMO];
-static __thread u32 t_fp_memo_next;
+static __thread eng_fp_memo* t_fp_memo;
+static __thread u8 t_fp_memo_rr[ENG_FP_MEMO_SETS];
 static __thread const eng_fp_memo* t_fp_last;   /* entry eng_guest_programs last used */
-static __thread eng_vpa_memo t_vpa_memo[ENG_VPA_MEMO];
-static __thread u32 t_vpa_memo_next;
-static __thread struct { u64 vp_wgen; u32 start; u32 instrs; } t_vpsize_memo;
+static __thread eng_vpa_memo* t_vpa_memo;
+static __thread u8 t_vpa_memo_rr[ENG_VPA_MEMO_SETS];
+static __thread struct { u64 vp_wgen; u32 instrs; } t_vpsize_memo[RSX_DSP_VP_INSTR];
 
 static int eng_prog_memo_on(void)
 {
@@ -2023,8 +2027,14 @@ static u32 eng_fp_program_size(const u8* uc, u32 loc, u32 off)
 {
     t_fp_last = NULL;
     if (!eng_prog_memo_on()) return rsx_fp_program_size(uc, ENG_FP_MAX_BYTES);
-    for (u32 i = 0; i < ENG_FP_MEMO; i++) {
-        const eng_fp_memo* m = &t_fp_memo[i];
+    if (!t_fp_memo) {
+        t_fp_memo = (eng_fp_memo*)calloc(ENG_FP_MEMO, sizeof(eng_fp_memo));
+        if (!t_fp_memo) return rsx_fp_program_size(uc, ENG_FP_MAX_BYTES);
+    }
+    const u32 set = (u32)((((uintptr_t)uc >> 4) ^ ((uintptr_t)uc >> 11)) & (ENG_FP_MEMO_SETS - 1u));
+    eng_fp_memo* base = &t_fp_memo[set * ENG_FP_MEMO_WAYS];
+    for (u32 w = 0; w < ENG_FP_MEMO_WAYS; w++) {
+        const eng_fp_memo* m = &base[w];
         if (m->uc == uc && m->size &&
             eng_guest_ptr(NULL, loc, off, m->size) == uc &&
             !memcmp(m->copy, uc, m->size)) {
@@ -2034,7 +2044,8 @@ static u32 eng_fp_program_size(const u8* uc, u32 loc, u32 off)
     }
     const u32 size = rsx_fp_program_size(uc, ENG_FP_MAX_BYTES);
     if (size && size <= ENG_FP_MEMO_BYTES && eng_guest_ptr(NULL, loc, off, size) == uc) {
-        eng_fp_memo* m = &t_fp_memo[t_fp_memo_next++ % ENG_FP_MEMO];
+        const u32 way = (t_fp_memo_rr[set]++) & (ENG_FP_MEMO_WAYS - 1u);
+        eng_fp_memo* m = &base[way];
         m->uc = uc;
         m->size = size;
         memcpy(m->copy, uc, size);
@@ -2047,12 +2058,18 @@ static u32 eng_fp_program_size(const u8* uc, u32 loc, u32 off)
 /* rsx_vp_analyze_inputs(uc, bytes, a), reused while the bytes match. */
 static int eng_vp_analyze_inputs(const u8* uc, u32 bytes, rsx_vp_input_analysis* a)
 {
-    if (!eng_prog_memo_on() || bytes > sizeof t_vpa_memo[0].copy)
+    if (!eng_prog_memo_on() || bytes > sizeof(t_vpa_memo[0].copy))
         return rsx_vp_analyze_inputs(uc, bytes, a);
+    if (!t_vpa_memo) {
+        t_vpa_memo = (eng_vpa_memo*)calloc(ENG_VPA_MEMO, sizeof(eng_vpa_memo));
+        if (!t_vpa_memo) return rsx_vp_analyze_inputs(uc, bytes, a);
+    }
     const int is_rsx = eng_vp_ptr_is_rsx(uc);
     const u64 wgen = is_rsx ? g.rsx.vp_wgen : 0;
-    for (u32 i = 0; i < ENG_VPA_MEMO; i++) {
-        eng_vpa_memo* m = &t_vpa_memo[i];
+    const u32 set = (u32)((((uintptr_t)uc >> 4) ^ (bytes >> 4)) & (ENG_VPA_MEMO_SETS - 1u));
+    eng_vpa_memo* base = &t_vpa_memo[set * ENG_VPA_MEMO_WAYS];
+    for (u32 w = 0; w < ENG_VPA_MEMO_WAYS; w++) {
+        eng_vpa_memo* m = &base[w];
         if (m->uc == uc && m->bytes == bytes) {
             if (is_rsx && m->vp_wgen == wgen) {
                 *a = m->analysis;
@@ -2066,7 +2083,8 @@ static int eng_vp_analyze_inputs(const u8* uc, u32 bytes, rsx_vp_input_analysis*
         }
     }
     const int r = rsx_vp_analyze_inputs(uc, bytes, a);
-    eng_vpa_memo* m = &t_vpa_memo[t_vpa_memo_next++ % ENG_VPA_MEMO];
+    const u32 way = (t_vpa_memo_rr[set]++) & (ENG_VPA_MEMO_WAYS - 1u);
+    eng_vpa_memo* m = &base[way];
     m->uc = uc;
     m->bytes = bytes;
     m->vp_wgen = wgen;
@@ -2451,19 +2469,18 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     if (!want_h) want_h = g.height;
 
     u32 slot = ENG_MAX_SURFACES;
-    for (u32 i = 0; i < g.n_surfaces; i++)
-        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset) {
-            const eng_surface* s = &g.surfaces[i];
-            if (s->fmt == want_fmt &&
-                ((s->w == want_w && s->h == want_h) ||
-                 (pitch && s->pitch == pitch && s->aa_grid == aa_grid &&
-                  s->w >= want_w && s->h >= want_h))) {
-                g.surfaces[i].last_use = g.frames;
-                return i;
-            }
-            slot = i;
-            break;
+    const u32 existing = eng_surf_find_exact(location, offset);
+    if (existing != ENG_INVALID) {
+        const eng_surface* s = &g.surfaces[existing];
+        if (s->fmt == want_fmt &&
+            ((s->w == want_w && s->h == want_h) ||
+             (pitch && s->pitch == pitch && s->aa_grid == aa_grid &&
+              s->w >= want_w && s->h >= want_h))) {
+            g.surfaces[existing].last_use = g.frames;
+            return existing;
         }
+        slot = existing;
+    }
 
     /* Never destroy a usable render target because one malformed command
      * decoded a guest pointer as clip dimensions. */
@@ -5281,15 +5298,13 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
     const u32 start = rsx_dsp_vp_start(&g.rsx);
     if (start < RSX_DSP_VP_INSTR) {
         vp_uc = (const u8*)(g.rsx.vp + start * 4);
-        if (g.rsx.vp_wgen && t_vpsize_memo.vp_wgen == g.rsx.vp_wgen &&
-            t_vpsize_memo.start == start) {
-            vp_instrs = t_vpsize_memo.instrs;
+        if (g.rsx.vp_wgen && t_vpsize_memo[start].vp_wgen == g.rsx.vp_wgen) {
+            vp_instrs = t_vpsize_memo[start].instrs;
         } else {
             vp_instrs = rsx_vp_program_size_instrs(
                 vp_uc, (RSX_DSP_VP_INSTR - start) * 16u);
-            t_vpsize_memo.vp_wgen = g.rsx.vp_wgen;
-            t_vpsize_memo.start = start;
-            t_vpsize_memo.instrs = vp_instrs;
+            t_vpsize_memo[start].vp_wgen = g.rsx.vp_wgen;
+            t_vpsize_memo[start].instrs = vp_instrs;
         }
     }
 
@@ -5303,7 +5318,8 @@ static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
         const u32 fp_off = rsx_dsp_fragment_program(&g.rsx, &fp_loc);
         fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, 16);
         fp_size = fp_uc ? eng_fp_program_size(fp_uc, fp_loc, fp_off) : 0;
-        if (fp_size) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
+        if (fp_size && (!t_fp_last || t_fp_last->uc != fp_uc || t_fp_last->size != fp_size))
+            fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
         if (!fp_uc) fp_size = 0;
     }
 
@@ -10071,7 +10087,9 @@ int rsx_draw_engine_init(u32 width, u32 height)
     memset(s_tbloom, 0, sizeof s_tbloom);
     memset(s_surf_idx, 0, sizeof s_surf_idx);
     memset(s_zdep_idx, 0, sizeof s_zdep_idx);
-    memset(&t_vpsize_memo, 0, sizeof t_vpsize_memo);
+    memset(t_vpsize_memo, 0, sizeof t_vpsize_memo);
+    if (t_fp_memo) memset(t_fp_memo, 0, ENG_FP_MEMO * sizeof(eng_fp_memo));
+    if (t_vpa_memo) memset(t_vpa_memo, 0, ENG_VPA_MEMO * sizeof(eng_vpa_memo));
     (void)rsx_wprof_enabled();
     g.width  = width  ? width  : 1280;
     g.height = height ? height : 720;
