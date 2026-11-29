@@ -2536,7 +2536,8 @@ static u32 s_eng_view_count;
 
 typedef enum {
     ENG_REC_DRAW, ENG_REC_CLEAR_COLOR, ENG_REC_CLEAR_DS, ENG_REC_DEPTH_RESOLVE,
-    ENG_REC_COLOR_SNAPSHOT, ENG_REC_DEPTH_COLOR
+    ENG_REC_COLOR_SNAPSHOT, ENG_REC_DEPTH_COLOR, ENG_REC_CUBE_COPY,
+    ENG_REC_READBACK_COPY
 } EngRecKind;
 
 typedef struct {
@@ -2572,6 +2573,29 @@ typedef struct {
 static EngRecord s_eng_rec[ENG_MAX_RECORDS];
 static u32 s_eng_rec_count;
 static u32 s_eng_dropped;
+
+enum { ENG_CUBE_COPY_MAX = 256 };
+typedef struct {
+    u32 dst;
+    u32 src[6];
+    u32 x[6], y[6];
+    u32 w, h;
+} EngCubeCopy;
+static EngCubeCopy s_eng_cube_copies[ENG_CUBE_COPY_MAX];
+static u32 s_eng_cube_copy_count;
+
+enum { ENG_RB_MAX = 64 };
+typedef struct {
+    int                  used;
+    int                  submitted;
+    u32                  surface;
+    u32                  x, y, w, h;
+    u32                  bpp;
+    u32                  copy_pitch;
+    id<MTLBuffer>        buf;
+    id<MTLCommandBuffer> cb;
+} EngAsyncRb;
+static EngAsyncRb s_eng_rb[ENG_RB_MAX];
 
 static u8* s_eng_stage;
 static u32 s_eng_stage_used, s_eng_stage_cap;
@@ -2895,7 +2919,11 @@ static MTLPixelFormat eng_pixel_format(rsx_be_format f)
 
 /* ---- staging ------------------------------------------------------------- */
 
-static void eng_encode_and_commit(id<MTLTexture> present_dst);
+static void eng_encode_and_commit_ex(id<MTLTexture> present_dst, int wait_complete);
+static void eng_encode_and_commit(id<MTLTexture> present_dst)
+{
+    eng_encode_and_commit_ex(present_dst, present_dst ? s_headless : 1);
+}
 
 static id<MTLBuffer> eng_stage_buffer_acquire(u32 cap)
 {
@@ -3021,6 +3049,13 @@ static void eng_shutdown(void* user)
     memset(s_eng_obj_retired, 0, sizeof s_eng_obj_retired);
     s_eng_pipe_count = s_eng_func_count = s_eng_samp_count = s_eng_view_count = 0;
     s_eng_rec_count = 0;
+    s_eng_cube_copy_count = 0;
+    for (u32 k = 0; k < ENG_RB_MAX; k++) {
+        s_eng_rb[k].buf = nil;
+        s_eng_rb[k].cb = nil;
+        s_eng_rb[k].used = 0;
+        s_eng_rb[k].submitted = 0;
+    }
     s_eng_stage_buf = nil; s_eng_stage = NULL;
     s_eng_stage_used = s_eng_stage_cap = 0;
     pthread_mutex_lock(&s_eng_stage_pool_lock);
@@ -3050,7 +3085,13 @@ static void eng_submit_and_wait(void* user, u32 reason)
 {
     (void)user;
     s_ft_flush_reason = reason;
-    eng_encode_and_commit(nil);
+    eng_encode_and_commit_ex(nil, 1);
+}
+
+static void eng_submit_async(void* user)
+{
+    (void)user;
+    if (s_eng_rec_count) eng_encode_and_commit_ex(nil, 0);
 }
 
 /* ---- resources ----------------------------------------------------------- */
@@ -3594,28 +3635,26 @@ static int mtl_cube_rt_copy(u32 handle, const rsx_be_cube_face faces[6], u32 w, 
         if (!src || faces[f].x + w > [src width] || faces[f].y + h > [src height])
             return -1;
     }
-    if (s_eng_rec_count) eng_encode_and_commit(nil);
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [s_queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        if (!cb || !blit) return -1;
-        for (u32 f = 0; f < 6; f++) {
-            id<MTLTexture> src = eng_obj(faces[f].handle);
-            [blit copyFromTexture:src
-                      sourceSlice:0
-                      sourceLevel:0
-                     sourceOrigin:MTLOriginMake(faces[f].x, faces[f].y, 0)
-                       sourceSize:MTLSizeMake(w, h, 1)
-                        toTexture:dst
-                 destinationSlice:f
-                 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
-        }
-        [blit endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        return ([cb status] == MTLCommandBufferStatusCompleted && ![cb error]) ? 0 : -1;
+    if (s_eng_rec_count >= ENG_MAX_RECORDS || s_eng_cube_copy_count >= ENG_CUBE_COPY_MAX) {
+        eng_encode_and_commit_ex(nil, 0);
     }
+    if (s_eng_rec_count >= ENG_MAX_RECORDS || s_eng_cube_copy_count >= ENG_CUBE_COPY_MAX)
+        return -1;
+    const u32 cidx = s_eng_cube_copy_count++;
+    EngCubeCopy* cc = &s_eng_cube_copies[cidx];
+    cc->dst = handle;
+    cc->w = w;
+    cc->h = h;
+    for (u32 f = 0; f < 6; f++) {
+        cc->src[f] = faces[f].handle;
+        cc->x[f] = faces[f].x;
+        cc->y[f] = faces[f].y;
+    }
+    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
+    memset(r, 0, sizeof *r);
+    r->kind = ENG_REC_CUBE_COPY;
+    r->resolve_dst = cidx;
+    return 0;
 }
 
 static u32 eng_cube_target_view(void* user, u32 location, u32 offset,
@@ -4149,6 +4188,53 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             [copy endEncoding];
             continue;
         }
+        if (s_eng_rec[i].kind == ENG_REC_CUBE_COPY) {
+            const EngRecord* r = &s_eng_rec[i++];
+            if (r->resolve_dst >= s_eng_cube_copy_count) { s_eng_dropped++; continue; }
+            const EngCubeCopy* cc = &s_eng_cube_copies[r->resolve_dst];
+            id<MTLTexture> dst = eng_obj(cc->dst);
+            if (!dst) { s_eng_dropped++; continue; }
+            id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+            if (!copy) { s_eng_dropped++; continue; }
+            s_ft_copies++;
+            for (u32 f = 0; f < 6; f++) {
+                id<MTLTexture> src = eng_obj(cc->src[f]);
+                if (!src || cc->x[f] + cc->w > [src width] || cc->y[f] + cc->h > [src height])
+                    continue;
+                [copy copyFromTexture:src sourceSlice:0 sourceLevel:0
+                       sourceOrigin:MTLOriginMake(cc->x[f], cc->y[f], 0)
+                         sourceSize:MTLSizeMake(cc->w, cc->h, 1)
+                          toTexture:dst destinationSlice:f destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+            [copy endEncoding];
+            continue;
+        }
+        if (s_eng_rec[i].kind == ENG_REC_READBACK_COPY) {
+            const EngRecord* r = &s_eng_rec[i++];
+            if (r->resolve_dst >= ENG_RB_MAX) continue;
+            EngAsyncRb* rb = &s_eng_rb[r->resolve_dst];
+            if (!rb->used || !rb->buf) continue;
+            id<MTLTexture> src = eng_obj(rb->surface);
+            if (!src || rb->x + rb->w > [src width] || rb->y + rb->h > [src height]) {
+                rb->cb = nil;
+                rb->submitted = 1;
+                continue;
+            }
+            id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+            if (!copy) { rb->cb = nil; rb->submitted = 1; continue; }
+            s_ft_copies++;
+            [copy copyFromTexture:src sourceSlice:0 sourceLevel:0
+                   sourceOrigin:MTLOriginMake(rb->x, rb->y, 0)
+                     sourceSize:MTLSizeMake(rb->w, rb->h, 1)
+                       toBuffer:rb->buf destinationOffset:0
+           destinationBytesPerRow:rb->copy_pitch
+         destinationBytesPerImage:(size_t)rb->copy_pitch * rb->h];
+            [copy endEncoding];
+            rb->cb = cb;
+            rb->submitted = 1;
+            continue;
+        }
         if (s_eng_rec[i].kind == ENG_REC_DEPTH_COLOR) {
             const EngRecord* r = &s_eng_rec[i++];
             id<MTLTexture> src = eng_obj(r->depth);
@@ -4215,6 +4301,8 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
                s_eng_rec[i].kind != ENG_REC_DEPTH_RESOLVE &&
                s_eng_rec[i].kind != ENG_REC_DEPTH_COLOR &&
                s_eng_rec[i].kind != ENG_REC_COLOR_SNAPSHOT &&
+               s_eng_rec[i].kind != ENG_REC_CUBE_COPY &&
+               s_eng_rec[i].kind != ENG_REC_READBACK_COPY &&
                !eng_record_is_rect_clear(&s_eng_rec[i])) {
             const EngRecord* r = &s_eng_rec[i];
             if (r->kind == ENG_REC_CLEAR_COLOR) {
@@ -4546,7 +4634,7 @@ static void eng_blit_hud(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int has_dr
     [blit endEncoding];
 }
 
-static void eng_encode_and_commit(id<MTLTexture> present_dst)
+static void eng_encode_and_commit_ex(id<MTLTexture> present_dst, int wait_complete)
 {
     s_eng_checked_completed = 0;
     @autoreleasepool {
@@ -4612,6 +4700,9 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
             }];
             eng_stage_hand_off(cb, stage);
             [cb commit];
+        } else if (!wait_complete) {
+            eng_stage_hand_off(cb, stage);
+            [cb commit];
         } else {
             const uint64_t ft_w0 = PS3_FT_ON() ? ps3_ft_now() : 0;
             eng_stage_hand_off(cb, stage);
@@ -4645,8 +4736,9 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
                     s_eng_dropped, ENG_MAX_RECORDS);
             s_eng_dropped = 0;
         }
-        s_eng_rec_count  = 0;
-        s_eng_stage_used = 0;
+        s_eng_rec_count       = 0;
+        s_eng_cube_copy_count = 0;
+        s_eng_stage_used      = 0;
         eng_collect_retired_objects();
     }
 }
@@ -4710,6 +4802,116 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
     [t getBytes:out bytesPerRow:out_pitch
      fromRegion:MTLRegionMake2D(x, y, w, h) mipmapLevel:0];
     if (ft_t0) ps3_ft_span(PS3_FT_READBACK, 0, w, h, ft_t0, ps3_ft_now());
+}
+
+static u32 mtl_pixel_format_bpp(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatA8Unorm:       return 1;
+    case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatRG8Unorm:
+    case MTLPixelFormatB5G6R5Unorm:
+    case MTLPixelFormatABGR4Unorm:
+    case MTLPixelFormatA1BGR5Unorm:   return 2;
+    case MTLPixelFormatRGBA8Unorm:
+    case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatBGRA8Unorm:
+    case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatR32Float:
+    case MTLPixelFormatRG16Unorm:
+    case MTLPixelFormatRG16Float:     return 4;
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRG32Float:     return 8;
+    case MTLPixelFormatRGBA32Float:   return 16;
+    default:                          return 0;
+    }
+}
+
+static u32 eng_readback_async(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h)
+{
+    (void)user;
+    id<MTLTexture> src = eng_obj(surface);
+    if (!s_dev || !src || !w || !h) return 0;
+    if (x + w > [src width] || y + h > [src height]) return 0;
+    const u32 bpp = mtl_pixel_format_bpp([src pixelFormat]);
+    if (!bpp) return 0;
+    if (s_eng_rec_count >= ENG_MAX_RECORDS) eng_encode_and_commit_ex(nil, 0);
+    if (s_eng_rec_count >= ENG_MAX_RECORDS) return 0;
+
+    u32 idx = ENG_RB_MAX;
+    for (u32 i = 0; i < ENG_RB_MAX; i++) {
+        if (!s_eng_rb[i].used) { idx = i; break; }
+    }
+    if (idx == ENG_RB_MAX) return 0;
+
+    const size_t row_bytes = (size_t)w * bpp;
+    const u32 copy_pitch = (u32)((row_bytes + 255u) & ~(size_t)255u);
+    @autoreleasepool {
+        id<MTLBuffer> buf = [s_dev newBufferWithLength:(size_t)copy_pitch * h
+                                               options:MTLResourceStorageModeShared];
+        if (!buf || ![buf contents]) return 0;
+        EngAsyncRb* rb = &s_eng_rb[idx];
+        rb->used       = 1;
+        rb->submitted  = 0;
+        rb->surface    = surface;
+        rb->x = x; rb->y = y; rb->w = w; rb->h = h;
+        rb->bpp        = bpp;
+        rb->copy_pitch = copy_pitch;
+        rb->buf        = buf;
+        rb->cb         = nil;
+    }
+    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
+    memset(r, 0, sizeof *r);
+    r->kind = ENG_REC_READBACK_COPY;
+    r->resolve_dst = idx;
+    return idx + 1u;
+}
+
+static void eng_readback_async_release(void* user, u32 ticket)
+{
+    (void)user;
+    if (!ticket || ticket > ENG_RB_MAX) return;
+    EngAsyncRb* rb = &s_eng_rb[ticket - 1u];
+    rb->buf = nil;
+    rb->cb  = nil;
+    rb->used = 0;
+    rb->submitted = 0;
+}
+
+static int eng_readback_async_fetch(void* user, u32 ticket, void* out, u32 out_pitch)
+{
+    if (!ticket || ticket > ENG_RB_MAX) return -1;
+    EngAsyncRb* rb = &s_eng_rb[ticket - 1u];
+    if (!rb->used || !rb->buf || !out || out_pitch < rb->w * rb->bpp) {
+        eng_readback_async_release(user, ticket);
+        return -1;
+    }
+    if (!rb->submitted) {
+        /* Copy is still in the open record batch: commit asynchronously now. */
+        eng_encode_and_commit_ex(nil, 0);
+    }
+    int ok = 0;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = rb->cb;
+        if (cb) {
+            if ([cb status] < MTLCommandBufferStatusCompleted)
+                [cb waitUntilCompleted];
+            ok = ([cb status] == MTLCommandBufferStatusCompleted && ![cb error]);
+        }
+        if (ok) {
+            const u8* src = (const u8*)[rb->buf contents];
+            const size_t row_bytes = (size_t)rb->w * rb->bpp;
+            for (u32 row = 0; row < rb->h; row++) {
+                memcpy((u8*)out + (size_t)row * out_pitch,
+                       src + (size_t)row * rb->copy_pitch, row_bytes);
+            }
+        }
+    }
+    eng_readback_async_release(user, ticket);
+    return ok ? 0 : -1;
 }
 
 /* Read depth through the existing full-size R32Float resolve, then copy the
@@ -4812,6 +5014,10 @@ static const rsx_draw_backend s_engine_backend = {
     .clear_depth_stencil_rect = eng_clear_depth_stencil_rect,
     .present              = eng_present,
     .readback             = eng_readback,
+    .readback_async       = eng_readback_async,
+    .readback_async_fetch = eng_readback_async_fetch,
+    .readback_async_release = eng_readback_async_release,
+    .submit_async         = eng_submit_async,
 };
 
 /* ---- public API ---------------------------------------------------------- */
