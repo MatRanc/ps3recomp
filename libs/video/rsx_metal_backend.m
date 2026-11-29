@@ -2588,6 +2588,7 @@ enum { ENG_RB_MAX = 64 };
 typedef struct {
     int                  used;
     int                  submitted;
+    u32                  gen;
     u32                  surface;
     u32                  x, y, w, h;
     u32                  bpp;
@@ -2596,6 +2597,12 @@ typedef struct {
     id<MTLCommandBuffer> cb;
 } EngAsyncRb;
 static EngAsyncRb s_eng_rb[ENG_RB_MAX];
+static u32        s_eng_rb_gen;
+
+/* Persistent Apple GPU pipeline binary archive (PS3RECOMP_MSL_CACHE/pipelines.metallib). */
+static id<MTLBinaryArchive> s_eng_bin_archive API_AVAILABLE(macos(11.0), ios(14.0));
+static NSString*            s_eng_bin_archive_path;
+static u32                  s_eng_bin_archive_dirty;
 
 static u8* s_eng_stage;
 static u32 s_eng_stage_used, s_eng_stage_cap;
@@ -3027,6 +3034,31 @@ static int eng_init(void* user, u32 width, u32 height)
     sd.minFilter = MTLSamplerMinMagFilterLinear;
     sd.magFilter = MTLSamplerMinMagFilterLinear;
     s_eng_linear_sampler = [s_dev newSamplerStateWithDescriptor:sd];
+
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        const char* cdir = getenv("PS3RECOMP_MSL_CACHE");
+        if (cdir && *cdir) {
+            NSString* path = [[NSString stringWithUTF8String:cdir]
+                stringByAppendingPathComponent:@"pipelines.metallib"];
+            s_eng_bin_archive_path = path;
+            MTLBinaryArchiveDescriptor* bad = [MTLBinaryArchiveDescriptor new];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                bad.url = [NSURL fileURLWithPath:path];
+                NSError* berr = nil;
+                s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:&berr];
+                if (s_eng_bin_archive) {
+                    fprintf(stderr, "[rsx engine/metal] loaded pipeline binary archive %s\n",
+                            [path UTF8String]);
+                } else {
+                    bad.url = nil;
+                    s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:nil];
+                }
+            } else {
+                s_eng_bin_archive = [s_dev newBinaryArchiveWithDescriptor:bad error:nil];
+            }
+            s_eng_bin_archive_dirty = 0;
+        }
+    }
     return s_eng_point_sampler && s_eng_linear_sampler ? 0 : -1;
 }
 
@@ -3078,6 +3110,15 @@ static void eng_shutdown(void* user)
     s_eng_encoding_failed = 0;
     s_eng_checked_completed = 0;
     s_eng_depth_staging = nil;
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        if (s_eng_bin_archive && s_eng_bin_archive_path && s_eng_bin_archive_dirty) {
+            [s_eng_bin_archive serializeToURL:[NSURL fileURLWithPath:s_eng_bin_archive_path]
+                                        error:nil];
+        }
+        s_eng_bin_archive = nil;
+        s_eng_bin_archive_path = nil;
+        s_eng_bin_archive_dirty = 0;
+    }
 }
 
 static u32 s_ft_flush_reason;   /* PS3_FTRACE: why the commit in progress was asked for */
@@ -3460,12 +3501,26 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     }
 
     NSError* err = nil;
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        if (s_eng_bin_archive) pd.binaryArchives = @[s_eng_bin_archive];
+    }
     id<MTLRenderPipelineState> pso =
         [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
     if (!pso) {
         fprintf(stderr, "[rsx engine/metal] pipeline state failed: %s\n",
                 [[err localizedDescription] UTF8String]);
         return 0;
+    }
+    if (@available(macOS 11.0, iOS 14.0, *)) {
+        if (s_eng_bin_archive && s_eng_bin_archive_path) {
+            if ([s_eng_bin_archive addRenderPipelineFunctionsWithDescriptor:pd error:nil]) {
+                s_eng_bin_archive_dirty++;
+                if ((s_eng_bin_archive_dirty % 32u) == 0u) {
+                    [s_eng_bin_archive serializeToURL:[NSURL fileURLWithPath:s_eng_bin_archive_path]
+                                                error:nil];
+                }
+            }
+        }
     }
 
     /* Depth and stencil are pipeline state in D3D12 and an encoder object in
@@ -4214,7 +4269,7 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             const EngRecord* r = &s_eng_rec[i++];
             if (r->resolve_dst >= ENG_RB_MAX) continue;
             EngAsyncRb* rb = &s_eng_rb[r->resolve_dst];
-            if (!rb->used || !rb->buf) continue;
+            if (!rb->used || !rb->buf || rb->gen != r->clear_flags) continue;
             id<MTLTexture> src = eng_obj(rb->surface);
             if (!src || rb->x + rb->w > [src width] || rb->y + rb->h > [src height]) {
                 rb->cb = nil;
@@ -4847,6 +4902,7 @@ static u32 eng_readback_async(void* user, u32 surface, u32 x, u32 y, u32 w, u32 
     }
     if (idx == ENG_RB_MAX) return 0;
 
+    const u32 gen = ++s_eng_rb_gen;
     const size_t row_bytes = (size_t)w * bpp;
     const u32 copy_pitch = (u32)((row_bytes + 255u) & ~(size_t)255u);
     @autoreleasepool {
@@ -4856,6 +4912,7 @@ static u32 eng_readback_async(void* user, u32 surface, u32 x, u32 y, u32 w, u32 
         EngAsyncRb* rb = &s_eng_rb[idx];
         rb->used       = 1;
         rb->submitted  = 0;
+        rb->gen        = gen;
         rb->surface    = surface;
         rb->x = x; rb->y = y; rb->w = w; rb->h = h;
         rb->bpp        = bpp;
@@ -4867,6 +4924,7 @@ static u32 eng_readback_async(void* user, u32 surface, u32 x, u32 y, u32 w, u32 
     memset(r, 0, sizeof *r);
     r->kind = ENG_REC_READBACK_COPY;
     r->resolve_dst = idx;
+    r->clear_flags = gen;
     return idx + 1u;
 }
 
@@ -4879,6 +4937,7 @@ static void eng_readback_async_release(void* user, u32 ticket)
     rb->cb  = nil;
     rb->used = 0;
     rb->submitted = 0;
+    rb->gen = 0;
 }
 
 static int eng_readback_async_fetch(void* user, u32 ticket, void* out, u32 out_pitch)
@@ -4896,7 +4955,7 @@ static int eng_readback_async_fetch(void* user, u32 ticket, void* out, u32 out_p
     int ok = 0;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = rb->cb;
-        if (cb) {
+        if (cb && [cb status] > MTLCommandBufferStatusNotEnqueued) {
             if ([cb status] < MTLCommandBufferStatusCompleted)
                 [cb waitUntilCompleted];
             ok = ([cb status] == MTLCommandBufferStatusCompleted && ![cb error]);
@@ -5014,6 +5073,10 @@ static const rsx_draw_backend s_engine_backend = {
     .clear_depth_stencil_rect = eng_clear_depth_stencil_rect,
     .present              = eng_present,
     .readback             = eng_readback,
+    .readback_async       = eng_readback_async,
+    .readback_async_fetch = eng_readback_async_fetch,
+    .readback_async_release = eng_readback_async_release,
+    .submit_async         = eng_submit_async,
 };
 
 /* ---- public API ---------------------------------------------------------- */
