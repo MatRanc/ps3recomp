@@ -140,14 +140,21 @@ static MetalFrameRateSession *fps_session(void)
     return session;
 }
 
+static void mtl_hud_note_presented(double presented_s);
+
 static void fps_track_drawable(id<CAMetalDrawable> drawable)
 {
     MetalFrameRateSession *session=fps_session();
-    if (!session || !drawable) return;
+    if (!drawable) return;
+    if (!session && !rsx_hud_env_enabled()) return;
     [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-        pthread_mutex_lock(&session->lock);
-        metal_frame_rate_presented(&session->stats,shown.presentedTime);
-        pthread_mutex_unlock(&session->lock);
+        const double t = shown.presentedTime;
+        if (session) {
+            pthread_mutex_lock(&session->lock);
+            metal_frame_rate_presented(&session->stats,t);
+            pthread_mutex_unlock(&session->lock);
+        }
+        if (t > 0.0) mtl_hud_note_presented(t);
     }];
 }
 
@@ -4425,7 +4432,8 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
     if (!e) return;
     [e setRenderPipelineState:s_eng_blit_pso];
     [e setFragmentTexture:src atIndex:0];
-    [e setFragmentSamplerState:s_eng_point_sampler atIndex:0];
+    const int same_size = ([src width] == [dst width] && [src height] == [dst height]);
+    [e setFragmentSamplerState:(same_size ? s_eng_point_sampler : s_eng_linear_sampler) atIndex:0];
     /* The video out's gamma (cellVideoOutSetGamma, the title's brightness
      * setting): out = in^gamma, as RPCS3's calibration pass applies it. The
      * sharpening taps are one source texel apart. */
@@ -4456,12 +4464,27 @@ static u32 s_mtl_hud_fps_frames;
 
 static u64 mtl_hud_now_us(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (u64)ts.tv_sec * 1000000ull + (u64)(ts.tv_nsec / 1000);
+    return (u64)(CACurrentMediaTime() * 1000000.0);
 }
 
-static void eng_blit_hud(id<MTLCommandBuffer> cb, id<MTLTexture> dst)
+static void mtl_hud_note_presented(double presented_s)
+{
+    if (!s_mtl_hud.initialized || !s_mtl_hud.enabled || presented_s <= 0.0) return;
+    const u64 ts_us = (u64)(presented_s * 1000000.0);
+    rsx_hud_record_present(&s_mtl_hud, ts_us);
+    s_mtl_hud_fps_frames++;
+    if (s_mtl_hud_fps_win_us == 0) {
+        s_mtl_hud_fps_win_us = ts_us;
+    } else if (ts_us >= s_mtl_hud_fps_win_us + 1000000ull) {
+        const double dt = (double)(ts_us - s_mtl_hud_fps_win_us) / 1000000.0;
+        const u32 fps = dt > 0.0 ? (u32)(s_mtl_hud_fps_frames / dt + 0.5) : 0u;
+        rsx_hud_set_fps(&s_mtl_hud, fps);
+        s_mtl_hud_fps_win_us = ts_us;
+        s_mtl_hud_fps_frames = 0;
+    }
+}
+
+static void eng_blit_hud(id<MTLCommandBuffer> cb, id<MTLTexture> dst, int has_drawable)
 {
     if (!rsx_hud_env_enabled() || !cb || !dst) return;
     if ([dst width] < RSX_HUD_W + RSX_HUD_MARGIN_X ||
@@ -4483,14 +4506,16 @@ static void eng_blit_hud(id<MTLCommandBuffer> cb, id<MTLTexture> dst)
         s_mtl_hud_tex = [s_dev newTextureWithDescriptor:td];
     }
     if (!s_mtl_hud_tex) return;
-    rsx_hud_record_present(&s_mtl_hud, now_us);
-    s_mtl_hud_fps_frames++;
-    if (now_us >= s_mtl_hud_fps_win_us + 1000000ull) {
-        const double dt = (double)(now_us - s_mtl_hud_fps_win_us) / 1000000.0;
-        const u32 fps = dt > 0.0 ? (u32)(s_mtl_hud_fps_frames / dt + 0.5) : 0u;
-        rsx_hud_set_fps(&s_mtl_hud, fps);
-        s_mtl_hud_fps_win_us = now_us;
-        s_mtl_hud_fps_frames = 0;
+    if (!has_drawable) {
+        rsx_hud_record_present(&s_mtl_hud, now_us);
+        s_mtl_hud_fps_frames++;
+        if (now_us >= s_mtl_hud_fps_win_us + 1000000ull) {
+            const double dt = (double)(now_us - s_mtl_hud_fps_win_us) / 1000000.0;
+            const u32 fps = dt > 0.0 ? (u32)(s_mtl_hud_fps_frames / dt + 0.5) : 0u;
+            rsx_hud_set_fps(&s_mtl_hud, fps);
+            s_mtl_hud_fps_win_us = now_us;
+            s_mtl_hud_fps_frames = 0;
+        }
     }
     if (rsx_hud_render_if_due(&s_mtl_hud, now_us, s_mtl_hud_buf)) {
         if ([dst pixelFormat] == MTLPixelFormatBGRA8Unorm ||
@@ -4545,6 +4570,12 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
                 }
                 dst = s_host_tex[host_slot];
             } else {
+                const CGFloat pw = (CGFloat)[present_dst width];
+                const CGFloat ph = (CGFloat)[present_dst height];
+                if (s_layer && pw > 0 && ph > 0 &&
+                    (s_layer.drawableSize.width != pw || s_layer.drawableSize.height != ph)) {
+                    s_layer.drawableSize = CGSizeMake(pw, ph);
+                }
                 drawable = [s_layer nextDrawable];
                 if (!drawable) {           /* compositor is busy; skip */
                     dispatch_semaphore_signal(s_inflight);
@@ -4567,7 +4598,7 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
         eng_encode_records(cb, stage);
         if (present_dst && dst) {
             eng_blit_to_display(cb, present_dst, dst);
-            eng_blit_hud(cb, dst);
+            eng_blit_hud(cb, dst, drawable != nil);
         }
         if (drawable) { fps_track_drawable(drawable); [cb presentDrawable:drawable]; }
         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
