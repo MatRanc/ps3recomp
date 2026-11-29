@@ -5014,10 +5014,6 @@ static const rsx_draw_backend s_engine_backend = {
     .clear_depth_stencil_rect = eng_clear_depth_stencil_rect,
     .present              = eng_present,
     .readback             = eng_readback,
-    .readback_async       = eng_readback_async,
-    .readback_async_fetch = eng_readback_async_fetch,
-    .readback_async_release = eng_readback_async_release,
-    .submit_async         = eng_submit_async,
 };
 
 /* ---- public API ---------------------------------------------------------- */
