@@ -4851,10 +4851,35 @@ static void eng_dump_frame(id<MTLTexture> src)
     free(rgba);
 }
 
+static int s_mtl_present_new_only = -1;
+static u32 s_mtl_last_present_frame;
+
+static int mtl_present_new_only_on(void)
+{
+    if (s_mtl_present_new_only < 0) {
+        const char* e = getenv("PS3RECOMP_VK_PRESENT_NEW_ONLY");
+        s_mtl_present_new_only = e && *e && strcmp(e, "0") != 0;
+    }
+    return s_mtl_present_new_only;
+}
+
+extern u32 cellGcm_flip_frame_count(void);
+
 static void eng_present(void* user, u32 surface)
 {
     (void)user;
-    /* The draw engine presents once per guest flip: count it for the
+    if (mtl_present_new_only_on()) {
+        const u32 present_frame = cellGcm_flip_frame_count();
+        if (present_frame && present_frame == s_mtl_last_present_frame) {
+            /* Duplicate outer frame-clock present (e.g. SetPrepareFlip without
+             * a new flip): flush any open draws without re-presenting or
+             * double-counting the display/HUD FPS. */
+            if (s_eng_rec_count) eng_encode_and_commit_ex(nil, 0);
+            return;
+        }
+        s_mtl_last_present_frame = present_frame;
+    }
+    /* The draw engine presents once per real guest flip: count it for the
      * PS3RECOMP_METAL_FPS "guest" figure (and the launcher's title). */
     rsx_metal_backend_note_guest_frame();
     id<MTLTexture> src = eng_obj(surface);
